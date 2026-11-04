@@ -301,7 +301,7 @@ static int SDL_URIDecode(const char *src, char *dst, int len)
             char isa = src[ri] >= 'a' && src[ri] <= 'f';
             char isA = src[ri] >= 'A' && src[ri] <= 'F';
             char isn = src[ri] >= '0' && src[ri] <= '9';
-            if (!(isa || isA || isn)) {
+            if (!(isa || isA || isn) || ri + (di == 1 ? 1 : 0) >= len) {
                 // not a hexadecimal
                 int sri;
                 for (sri = ri - di; sri <= ri; sri += 1) {
@@ -335,10 +335,15 @@ static int SDL_URIDecode(const char *src, char *dst, int len)
 
 int SDL_URIToLocal(const char *src, char *dst)
 {
-    if (SDL_memcmp(src, "file:/", 6) == 0) {
+    if (!src || !dst) {
+        return -1;
+    }
+    if (SDL_strncmp(src, "file:/", 6) == 0) {
         src += 6; // local file?
     } else if (SDL_strstr(src, ":/") != NULL) {
         return -1; // wrong scheme
+    } else if (src[0] != '/') {
+        return -1;
     }
 
     bool local = src[0] != '/' || (src[0] != '\0' && src[1] == '/');

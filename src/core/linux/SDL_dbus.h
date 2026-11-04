@@ -143,6 +143,7 @@ extern void SDL_DBus_PumpEvents(void);
 extern char *SDL_DBus_GetLocalMachineId(void);
 
 extern char **SDL_DBus_DocumentsPortalRetrieveFiles(const char *key, int *files_count);
+extern char **SDL_DBus_DocumentsPortalRetrieveFilesTimeout(const char *key, int *files_count, int timeout_ms);
 
 extern int SDL_DBus_CameraPortalRequestAccess(void);
 

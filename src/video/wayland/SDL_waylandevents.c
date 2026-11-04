@@ -69,6 +69,7 @@
 #include "../../events/SDL_keysym_to_scancode_c.h"
 #include "../../events/imKStoUCS.h"
 #include <errno.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon-compose.h>
@@ -490,6 +491,21 @@ int Wayland_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
     int ret;
     bool poll_alarm_set = false;
 
+    wl_list_for_each (seat, &d->seat_list, link) {
+        SDL_WaylandDataOffer *offer;
+        for (offer = seat->data_device ? seat->data_device->drop_offers : NULL;
+             offer; offer = offer->drop_next) {
+            if (offer->read_fd < 0) {
+                continue;
+            }
+            const Sint64 drop_poll_ns = SDL_MS_TO_NS(10);
+            if (timeoutNS < 0 || drop_poll_ns < timeoutNS) {
+                timeoutNS = drop_poll_ns;
+                poll_alarm_set = true;
+            }
+        }
+    }
+
 #ifdef SDL_USE_IME
     SDL_Window *keyboard_focus = SDL_GetKeyboardFocus();
     if (!d->text_input_manager && keyboard_focus && SDL_TextInputActive(keyboard_focus)) {
@@ -571,6 +587,155 @@ int Wayland_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
     return 1;
 }
 
+#ifdef SDL_USE_LIBDBUS
+static int Wayland_PortalRetrieveFiles(void *data)
+{
+    SDL_WaylandDataOffer *offer = data;
+    offer->portal_paths = SDL_DBus_DocumentsPortalRetrieveFilesTimeout(
+        offer->drop_buffer, &offer->portal_path_count, 5000);
+    SDL_SetAtomicInt(&offer->portal_done, 1);
+    return 0;
+}
+#endif
+
+static void Wayland_PumpDropTransfers(SDL_VideoData *video_data)
+{
+    SDL_WaylandSeat *seat;
+    wl_list_for_each(seat, &video_data->seat_list, link) {
+        SDL_WaylandDataDevice *device = seat->data_device;
+        SDL_WaylandDataOffer **link = device ? &device->drop_offers : NULL;
+        while (link && *link) {
+        SDL_WaylandDataOffer *offer = *link;
+        if (offer->read_fd >= 0) {
+
+        bool complete = false;
+        bool failed = !offer->portal_thread &&
+            (offer->drop_window == NULL ||
+             SDL_GetTicksNS() - offer->drop_started_ns >= SDL_MS_TO_NS(5000));
+        char chunk[PIPE_BUF];
+        while (!failed) {
+            ssize_t count = read(offer->read_fd, chunk, sizeof(chunk));
+            if (count > 0) {
+                if ((size_t)count > 64u * 1024u * 1024u - offer->drop_length) {
+                    failed = true;
+                    break;
+                }
+                void *buffer = SDL_realloc(offer->drop_buffer, offer->drop_length + (size_t)count + 1);
+                if (!buffer) {
+                    failed = true;
+                    break;
+                }
+                offer->drop_buffer = buffer;
+                SDL_memcpy((char *)buffer + offer->drop_length, chunk, (size_t)count);
+                offer->drop_length += (size_t)count;
+                continue;
+            }
+            if (count == 0) {
+                complete = true;
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                failed = true;
+            }
+            break;
+        }
+
+        if (!complete && !failed) {
+            continue;
+        }
+
+        bool succeeded = false;
+#ifdef SDL_USE_LIBDBUS
+        bool portal_complete = false;
+        if (complete && offer->drop_mime_type &&
+                SDL_strcmp(offer->drop_mime_type, FILE_PORTAL_MIME) == 0) {
+            if (offer->portal_thread == NULL) {
+                offer->drop_buffer = SDL_realloc(offer->drop_buffer, offer->drop_length + 1);
+                if (offer->drop_buffer == NULL) {
+                    failed = true;
+                } else {
+                    ((char *)offer->drop_buffer)[offer->drop_length] = '\0';
+                    SDL_SetAtomicInt(&offer->portal_done, 0);
+                    offer->portal_thread = SDL_CreateThread(Wayland_PortalRetrieveFiles,
+                        "Wayland_DropPortal", offer);
+                    if (offer->portal_thread == NULL) {
+                        failed = true;
+                    } else {
+                        continue;
+                    }
+                }
+            } else if (!SDL_GetAtomicInt(&offer->portal_done)) {
+                continue;
+            } else {
+                SDL_WaitThread(offer->portal_thread, NULL);
+                offer->portal_thread = NULL;
+                if (offer->drop_window != NULL) {
+                    for (int i = 0; offer->portal_paths && i < offer->portal_path_count; ++i) {
+                        SDL_SendDropPosition(offer->drop_window, offer->drop_x, offer->drop_y);
+                        succeeded |= SDL_SendDropFile(offer->drop_window, NULL, offer->portal_paths[i]);
+                    }
+                }
+                if (offer->portal_paths != NULL) {
+                    SDL_DBus_GetContext()->free_string_array(offer->portal_paths);
+                    offer->portal_paths = NULL;
+                }
+                portal_complete = true;
+            }
+        }
+#endif
+
+        if (offer->drop_window) {
+            if (failed) {
+                SDL_SetError("Asynchronous Wayland drop receive failed or timed out");
+                SDL_SendDropComplete(offer->drop_window);
+            } else if (complete) {
+            char *buffer = offer->drop_buffer;
+            if (buffer) {
+                buffer[offer->drop_length] = '\0';
+            }
+#ifdef SDL_USE_LIBDBUS
+            if (portal_complete) {
+                buffer = NULL;
+            }
+#endif
+            if (buffer) {
+                buffer[offer->drop_length] = '\0';
+                char *saveptr = NULL;
+                char *token = SDL_strtok_r(buffer, "\r\n", &saveptr);
+                while (token) {
+                    if (offer->drop_has_file) {
+                        int decoded = token[0] == '#' ? -1 : SDL_URIToLocal(token, token);
+                        if (decoded >= 0) {
+                            SDL_SendDropPosition(offer->drop_window, offer->drop_x, offer->drop_y);
+                            succeeded |= SDL_SendDropFile(offer->drop_window, NULL, token);
+                        }
+                    } else if (offer->drop_has_text) {
+                        SDL_SendDropPosition(offer->drop_window, offer->drop_x, offer->drop_y);
+                        succeeded |= SDL_SendDropText(offer->drop_window, token);
+                    }
+                    token = SDL_strtok_r(NULL, "\r\n", &saveptr);
+                }
+            }
+            SDL_SendDropComplete(offer->drop_window);
+            }
+        }
+        if (complete && succeeded &&
+                wl_data_offer_get_version(offer->offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION) {
+            wl_data_offer_finish(offer->offer);
+        }
+        SDL_WaylandDataOffer *next = offer->drop_next;
+        Wayland_DataOfferDestroy(offer);
+        *link = next;
+        } else {
+            link = &offer->drop_next;
+        }
+        }
+    }
+}
+
 void Wayland_PumpEvents(SDL_VideoDevice *_this)
 {
     SDL_VideoData *d = _this->internal;
@@ -638,6 +803,7 @@ void Wayland_PumpEvents(SDL_VideoDevice *_this)
     }
 
     if (ret >= 0) {
+        Wayland_PumpDropTransfers(d);
         // Synthesize key repeat events.
         wl_list_for_each (seat, &d->seat_list, link) {
             if (seat->keyboard.repeat.key) {
@@ -2741,28 +2907,41 @@ static void data_device_handle_enter(void *data, struct wl_data_device *wl_data_
 
     if (data_device->drag_offer && window && window->accepts_drag_and_drop) {
         // TODO: SDL Support more mime types
-#ifdef SDL_USE_LIBDBUS
-        if (Wayland_DataOfferHasMIME(data_device->drag_offer, FILE_PORTAL_MIME)) {
-            data_device->has_mime_file = true;
-            data_device->mime_type = FILE_PORTAL_MIME;
-            wl_data_offer_accept(id, serial, FILE_PORTAL_MIME);
-        }
-#endif
         if (Wayland_DataOfferHasMIME(data_device->drag_offer, FILE_MIME)) {
             data_device->has_mime_file = true;
             data_device->mime_type = FILE_MIME;
             wl_data_offer_accept(id, serial, FILE_MIME);
         }
+#ifdef SDL_USE_LIBDBUS
+        else if (Wayland_DataOfferHasMIME(data_device->drag_offer, FILE_PORTAL_MIME)) {
+            data_device->has_mime_file = true;
+            data_device->mime_type = FILE_PORTAL_MIME;
+            wl_data_offer_accept(id, serial, FILE_PORTAL_MIME);
+        }
+#endif
 
-        size_t mime_count = 0;
-        const char *const *text_mime_types = Wayland_GetTextMimeTypes(SDL_GetVideoDevice(), &mime_count);
-        for (size_t i = 0; i < mime_count; ++i) {
-            if (Wayland_DataOfferHasMIME(data_device->drag_offer, text_mime_types[i])) {
-                data_device->has_mime_text = true;
-                data_device->mime_type = text_mime_types[i];
-                wl_data_offer_accept(id, serial, text_mime_types[i]);
-                break;
+        // Prefer a file offer over accompanying text representations. The drop
+        // handler uses mime_type to decode the payload, so overwriting FILE_MIME
+        // with text/plain would parse the file list as ordinary text.
+        if (!data_device->has_mime_file) {
+            size_t mime_count = 0;
+            const char *const *text_mime_types = Wayland_GetTextMimeTypes(SDL_GetVideoDevice(), &mime_count);
+            for (size_t i = 0; i < mime_count; ++i) {
+                if (Wayland_DataOfferHasMIME(data_device->drag_offer, text_mime_types[i])) {
+                    data_device->has_mime_text = true;
+                    data_device->mime_type = text_mime_types[i];
+                    wl_data_offer_accept(id, serial, text_mime_types[i]);
+                    break;
+                }
             }
+        }
+
+        if (SDL_getenv("DEPATH_TEST_DND")) {
+            SDL_Log("DND_WAYLAND_ENTER window=%u file=%d text=%d mime=%s at=%.2f,%.2f",
+                    window->sdlwindow->id, data_device->has_mime_file,
+                    data_device->has_mime_text,
+                    data_device->mime_type ? data_device->mime_type : "none",
+                    wl_fixed_to_double(x), wl_fixed_to_double(y));
         }
 
         if (data_device->has_mime_file || data_device->has_mime_text) {
@@ -2786,6 +2965,9 @@ static void data_device_handle_enter(void *data, struct wl_data_device *wl_data_
             dx *= window->pointer_scale.x;
             dy *= window->pointer_scale.y;
 
+            data_device->drag_offer->drop_x = (float)dx;
+            data_device->drag_offer->drop_y = (float)dy;
+
             SDL_SendDropPosition(data_device->dnd_window, (float)dx, (float)dy);
             SDL_LogTrace(SDL_LOG_CATEGORY_INPUT,
                          ". In wl_data_device_listener . data_device_handle_enter on data_offer 0x%08x at %d x %d into window %d for serial %d",
@@ -2803,6 +2985,12 @@ static void data_device_handle_enter(void *data, struct wl_data_device *wl_data_
                          WAYLAND_wl_proxy_get_id((struct wl_proxy *)id), wl_fixed_to_int(x), wl_fixed_to_int(y), serial);
         }
     } else {
+        if (SDL_getenv("DEPATH_TEST_DND")) {
+            SDL_Log("DND_WAYLAND_REJECT surface=%p window=%p accepts=%d offer=%d",
+                    (void *)surface, (void *)window,
+                    window ? window->accepts_drag_and_drop : 0,
+                    data_device->drag_offer != NULL);
+        }
         data_device->dnd_window = NULL;
         data_device->dnd_surface = NULL;
 
@@ -2825,6 +3013,9 @@ static void data_device_handle_leave(void *data, struct wl_data_device *wl_data_
     SDL_WaylandDataDevice *data_device = data;
 
     if (data_device->drag_offer) {
+        if (data_device->drag_offer->read_fd >= 0) {
+            return;
+        }
         if (data_device->dnd_window) {
             SDL_SendDropComplete(data_device->dnd_window);
             SDL_LogTrace(SDL_LOG_CATEGORY_INPUT,
@@ -2854,6 +3045,11 @@ static void data_device_handle_motion(void *data, struct wl_data_device *wl_data
     SDL_WaylandDataDevice *data_device = data;
 
     if (data_device->drag_offer && data_device->dnd_window && (data_device->has_mime_file || data_device->has_mime_text)) {
+        if (SDL_getenv("DEPATH_TEST_DND")) {
+            SDL_Log("DND_WAYLAND_MOTION window=%u at=%.2f,%.2f",
+                    data_device->dnd_window->id,
+                    wl_fixed_to_double(x), wl_fixed_to_double(y));
+        }
         SDL_WindowData *window_data = data_device->dnd_window->internal;
         double dx = wl_fixed_to_double(x);
         double dy = wl_fixed_to_double(y);
@@ -2866,6 +3062,8 @@ static void data_device_handle_motion(void *data, struct wl_data_device *wl_data
 
         dx *= window_data->pointer_scale.x;
         dy *= window_data->pointer_scale.y;
+        data_device->drag_offer->drop_x = (float)dx;
+        data_device->drag_offer->drop_y = (float)dy;
 
         /* XXX: Send the filename here if the event system ever starts passing it though.
          *      Any future implementation should cache the filenames, as otherwise this could
@@ -2889,83 +3087,30 @@ static void data_device_handle_drop(void *data, struct wl_data_device *wl_data_d
     SDL_WaylandDataDevice *data_device = data;
 
     if (data_device->drag_offer && data_device->dnd_window && (data_device->has_mime_file || data_device->has_mime_text)) {
+        if (SDL_getenv("DEPATH_TEST_DND")) {
+            SDL_Log("DND_WAYLAND_DROP window=%u file=%d text=%d mime=%s",
+                    data_device->dnd_window->id, data_device->has_mime_file,
+                    data_device->has_mime_text,
+                    data_device->mime_type ? data_device->mime_type : "none");
+        }
         SDL_LogTrace(SDL_LOG_CATEGORY_INPUT,
                      ". In wl_data_device_listener . data_device_handle_drop on data_offer 0x%08x in window %d serial %d",
                      WAYLAND_wl_proxy_get_id((struct wl_proxy *)data_device->drag_offer->offer),
                      SDL_GetWindowID(data_device->dnd_window), data_device->drag_serial);
-        // TODO: SDL Support more mime types
-        size_t length;
-        bool drop_handled = false;
-#ifdef SDL_USE_LIBDBUS
-        if (Wayland_DataOfferHasMIME(data_device->drag_offer, FILE_PORTAL_MIME)) {
-            void *buffer = Wayland_DataOfferReceive(data_device->drag_offer, FILE_PORTAL_MIME, &length, false);
-            if (buffer) {
-                SDL_DBusContext *dbus = SDL_DBus_GetContext();
-                if (dbus) {
-                    int path_count = 0;
-                    char **paths = SDL_DBus_DocumentsPortalRetrieveFiles(buffer, &path_count);
-                    // If dropped files contain a directory the list is empty
-                    if (paths && path_count > 0) {
-                        int i;
-                        for (i = 0; i < path_count; i++) {
-                            SDL_SendDropFile(data_device->dnd_window, NULL, paths[i]);
-                        }
-                        dbus->free_string_array(paths);
-                        SDL_SendDropComplete(data_device->dnd_window);
-                        drop_handled = true;
-                    }
-                }
-                SDL_free(buffer);
-            }
-        }
-#endif
-        /* If XDG document portal fails fallback.
-         * When running a flatpak sandbox this will most likely be a list of
-         * non paths that are not visible to the application
-         */
-        if (!drop_handled) {
-            void *buffer = Wayland_DataOfferReceive(data_device->drag_offer, data_device->mime_type, &length, false);
-            if (data_device->has_mime_file) {
-                if (buffer) {
-                    char *saveptr = NULL;
-                    char *token = SDL_strtok_r((char *)buffer, "\r\n", &saveptr);
-                    while (token) {
-                        if (SDL_URIToLocal(token, token) >= 0) {
-                            SDL_SendDropFile(data_device->dnd_window, NULL, token);
-                        }
-                        token = SDL_strtok_r(NULL, "\r\n", &saveptr);
-                    }
-                    SDL_free(buffer);
-                    SDL_SendDropComplete(data_device->dnd_window);
-                } else {
-                    SDL_SendDropComplete(data_device->dnd_window);
-                }
-                drop_handled = true;
-            } else if (data_device->has_mime_text) {
-                if (buffer) {
-                    char *saveptr = NULL;
-                    char *token = SDL_strtok_r((char *)buffer, "\r\n", &saveptr);
-                    while (token) {
-                        SDL_SendDropText(data_device->dnd_window, token);
-                        token = SDL_strtok_r(NULL, "\r\n", &saveptr);
-                    }
-                    SDL_free(buffer);
-                    SDL_SendDropComplete(data_device->dnd_window);
-                } else {
-                    /* Even though there has been a valid data offer,
-                     *  and there have been valid Enter, Motion, and Drop callbacks,
-                     *  Wayland_data_offer_receive may return an empty buffer,
-                     *  because the data is actually in the primary selection device,
-                     *  not in the data device.
-                     */
-                    SDL_SendDropComplete(data_device->dnd_window);
-                }
-                drop_handled = true;
-            }
-        }
-
-        if (drop_handled && wl_data_offer_get_version(data_device->drag_offer->offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION) {
-            wl_data_offer_finish(data_device->drag_offer->offer);
+        SDL_WaylandDataOffer *offer = data_device->drag_offer;
+        offer->drop_window = data_device->dnd_window;
+        offer->drop_mime_type = data_device->mime_type;
+        offer->drop_has_file = data_device->has_mime_file;
+        offer->drop_has_text = data_device->has_mime_text;
+        if (!Wayland_DataOfferBeginDropReceive(offer, offer->drop_mime_type)) {
+            SDL_SetError("Could not start asynchronous drop receive");
+            SDL_SendDropComplete(offer->drop_window);
+            Wayland_DataOfferDestroy(offer);
+            data_device->drag_offer = NULL;
+        } else {
+            offer->drop_next = data_device->drop_offers;
+            data_device->drop_offers = offer;
+            data_device->drag_offer = NULL;
         }
     } else {
         SDL_LogTrace(SDL_LOG_CATEGORY_INPUT,
@@ -2973,8 +3118,6 @@ static void data_device_handle_drop(void *data, struct wl_data_device *wl_data_d
                      -1, -1);
     }
 
-    Wayland_DataOfferDestroy(data_device->drag_offer);
-    data_device->drag_offer = NULL;
 }
 
 static void data_device_handle_selection(void *data, struct wl_data_device *wl_data_device,
@@ -3663,6 +3806,12 @@ void Wayland_SeatDestroy(SDL_WaylandSeat *seat, bool shutting_down)
         }
         if (seat->data_device->drag_offer) {
             Wayland_DataOfferDestroy(seat->data_device->drag_offer);
+        }
+        SDL_WaylandDataOffer *drop_offer = seat->data_device->drop_offers;
+        while (drop_offer) {
+            SDL_WaylandDataOffer *next = drop_offer->drop_next;
+            Wayland_DataOfferDestroy(drop_offer);
+            drop_offer = next;
         }
         if (seat->data_device->data_device) {
             if (wl_data_device_get_version(seat->data_device->data_device) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION) {

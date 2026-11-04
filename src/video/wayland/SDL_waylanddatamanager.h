@@ -59,7 +59,7 @@ typedef struct
     SDL_WaylandUserdata userdata;
 } SDL_WaylandPrimarySelectionSource;
 
-typedef struct
+typedef struct SDL_WaylandDataOffer
 {
     struct wl_data_offer *offer;
     struct wl_array mimes;
@@ -68,6 +68,18 @@ typedef struct
     // Callback data for queued receive.
     struct wl_callback *callback;
     int read_fd;
+    void *drop_buffer;
+    size_t drop_length;
+    Uint64 drop_started_ns;
+    SDL_Window *drop_window;
+    const char *drop_mime_type;
+    bool drop_has_file, drop_has_text;
+    float drop_x, drop_y;
+    struct SDL_WaylandDataOffer *drop_next;
+    SDL_Thread *portal_thread;
+    SDL_AtomicInt portal_done;
+    char **portal_paths;
+    int portal_path_count;
 } SDL_WaylandDataOffer;
 
 typedef struct
@@ -86,6 +98,7 @@ struct SDL_WaylandDataDevice
     // Drag and Drop
     uint32_t drag_serial;
     SDL_WaylandDataOffer *drag_offer;
+    SDL_WaylandDataOffer *drop_offers;
     SDL_WaylandDataOffer *selection_offer;
     const char *mime_type;
     bool has_mime_file, has_mime_text;
@@ -119,6 +132,7 @@ extern void Wayland_PrimarySelectionSourceDestroy(SDL_WaylandPrimarySelectionSou
 
 // Wayland Data / Primary Selection Offer - (Receiving)
 extern void *Wayland_DataOfferReceive(SDL_WaylandDataOffer *offer, const char *mime_type, size_t *length, bool extended_timeout);
+extern bool Wayland_DataOfferBeginDropReceive(SDL_WaylandDataOffer *offer, const char *mime_type);
 extern void *Wayland_PrimarySelectionOfferReceive(SDL_WaylandPrimarySelectionOffer *offer, const char *mime_type, size_t *length);
 extern bool Wayland_DataOfferHasMIME(SDL_WaylandDataOffer *offer, const char *mime_type);
 extern void Wayland_DataDeviceSetSelectionOffer(SDL_WaylandDataDevice *data_device, SDL_WaylandDataOffer *offer);

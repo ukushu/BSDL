@@ -779,6 +779,11 @@ char *SDL_DBus_GetLocalMachineId(void)
  */
 char **SDL_DBus_DocumentsPortalRetrieveFiles(const char *key, int *path_count)
 {
+    return SDL_DBus_DocumentsPortalRetrieveFilesTimeout(key, path_count, DBUS_TIMEOUT_USE_DEFAULT);
+}
+
+char **SDL_DBus_DocumentsPortalRetrieveFilesTimeout(const char *key, int *path_count, int timeout_ms)
+{
     DBusError err;
     DBusMessageIter iter, iterDict;
     char **paths = NULL;
@@ -814,7 +819,7 @@ char **SDL_DBus_DocumentsPortalRetrieveFiles(const char *key, int *path_count)
         goto failed;
     }
 
-    reply = dbus.connection_send_with_reply_and_block(dbus.session_conn, msg, DBUS_TIMEOUT_USE_DEFAULT, &err);
+    reply = dbus.connection_send_with_reply_and_block(dbus.session_conn, msg, timeout_ms, &err);
     dbus.message_unref(msg);
 
     if (reply) {

@@ -3884,6 +3884,21 @@ void Wayland_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
     SDL_WindowData *wind = window->internal;
 
     if (data && wind) {
+        SDL_WaylandSeat *seat;
+        wl_list_for_each(seat, &data->seat_list, link) {
+            if (seat->data_device && seat->data_device->dnd_window == window) {
+                seat->data_device->dnd_window = NULL;
+                seat->data_device->dnd_surface = NULL;
+            }
+            if (seat->data_device) {
+                SDL_WaylandDataOffer *offer;
+                for (offer = seat->data_device->drop_offers; offer; offer = offer->drop_next) {
+                    if (offer->drop_window == window) {
+                        offer->drop_window = NULL;
+                    }
+                }
+            }
+        }
         /* Roundtrip before destroying the window to make sure that it has received input leave events, so that
          * no internal structures are left pointing to the destroyed window.
          */

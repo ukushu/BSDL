@@ -45,6 +45,7 @@
  */
 #define DEFAULT_PIPE_TIMEOUT_NS SDL_MS_TO_NS(14)
 #define EXTENDED_PIPE_TIMEOUT_NS SDL_MS_TO_NS(5000)
+#define MAX_DATA_OFFER_SIZE (64u * 1024u * 1024u)
 
 /* sigtimedwait() is an optional part of POSIX.1-2001, and OpenBSD doesn't implement it.
  * Based on https://comp.unix.programmer.narkive.com/rEDH0sPT/sigtimedwait-implementation
@@ -133,7 +134,7 @@ static ssize_t WritePipe(int fd, const void *buffer, size_t total_length, size_t
     return bytes_written;
 }
 
-static ssize_t ReadPipe(int fd, void **buffer, size_t *total_length, Sint64 timeout_ns)
+static ssize_t ReadPipe(int fd, void **buffer, size_t *total_length, Sint64 timeout_ns, bool *timed_out)
 {
     void *output_buffer = NULL;
     char temp[PIPE_BUF];
@@ -145,11 +146,17 @@ static ssize_t ReadPipe(int fd, void **buffer, size_t *total_length, Sint64 time
         bytes_read = read(fd, temp, sizeof(temp));
     } else if (ready == 0) {
         SDL_SetError("Pipe timeout");
+        *timed_out = true;
     } else {
         SDL_SetError("Pipe poll error");
+        bytes_read = -1;
     }
 
     if (bytes_read > 0) {
+        if ((size_t)bytes_read > MAX_DATA_OFFER_SIZE - *total_length) {
+            SDL_SetError("Data offer exceeds size limit");
+            return -1;
+        }
         const size_t pos = *total_length;
         *total_length += bytes_read;
 
@@ -439,11 +446,16 @@ static void offer_source_done_handler(void *data, struct wl_callback *callback, 
     wl_callback_destroy(offer->callback);
     offer->callback = NULL;
 
-    while (ReadPipe(offer->read_fd, (void **)&id, &length, DEFAULT_PIPE_TIMEOUT_NS) > 0) {
+    bool timed_out = false;
+    while (ReadPipe(offer->read_fd, (void **)&id, &length, DEFAULT_PIPE_TIMEOUT_NS, &timed_out) > 0) {
     }
     close(offer->read_fd);
     offer->read_fd = -1;
 
+    if (timed_out) {
+        SDL_free(id);
+        id = NULL;
+    }
     if (id) {
         const bool source_is_external = SDL_strncmp(offer->data_device->id_str, id, length) != 0;
         SDL_free(id);
@@ -599,9 +611,27 @@ void *Wayland_DataOfferReceive(SDL_WaylandDataOffer *offer, const char *mime_typ
 
         WAYLAND_wl_display_flush(data_device->seat->display->display);
 
-        while (ReadPipe(pipefd[0], &buffer, length, timeout) > 0) {
+        ssize_t bytes_read;
+        bool timed_out = false;
+        const Uint64 deadline = SDL_GetTicksNS() + (Uint64)timeout;
+        while (true) {
+            const Uint64 now = SDL_GetTicksNS();
+            if (now >= deadline) {
+                SDL_SetError("Data offer timed out");
+                timed_out = true;
+                bytes_read = 0;
+                break;
+            }
+            bytes_read = ReadPipe(pipefd[0], &buffer, length,
+                (Sint64)(deadline - now), &timed_out);
+            if (bytes_read <= 0) break;
         }
         close(pipefd[0]);
+        if (bytes_read < 0 || timed_out) {
+            SDL_free(buffer);
+            buffer = NULL;
+            *length = 0;
+        }
     } else {
         SDL_SetError("Could not create pipe");
     }
@@ -611,6 +641,30 @@ void *Wayland_DataOfferReceive(SDL_WaylandDataOffer *offer, const char *mime_typ
                  mime_type, *length, buffer);
 
     return buffer;
+}
+
+bool Wayland_DataOfferBeginDropReceive(SDL_WaylandDataOffer *offer, const char *mime_type)
+{
+    int pipefd[2];
+    if (!offer || !mime_type || pipe2(pipefd, O_CLOEXEC) < 0) {
+        return false;
+    }
+
+    int flags = fcntl(pipefd[0], F_GETFL);
+    if (flags < 0 || fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+
+    offer->read_fd = pipefd[0];
+    offer->drop_buffer = NULL;
+    offer->drop_length = 0;
+    offer->drop_started_ns = SDL_GetTicksNS();
+    wl_data_offer_receive(offer->offer, mime_type, pipefd[1]);
+    close(pipefd[1]);
+    WAYLAND_wl_display_flush(offer->data_device->seat->display->display);
+    return true;
 }
 
 void *Wayland_PrimarySelectionOfferReceive(SDL_WaylandPrimarySelectionOffer *offer, const char *mime_type, size_t *length)
@@ -632,9 +686,15 @@ void *Wayland_PrimarySelectionOfferReceive(SDL_WaylandPrimarySelectionOffer *off
 
         WAYLAND_wl_display_flush(primary_selection_device->seat->display->display);
 
-        while (ReadPipe(pipefd[0], &buffer, length, EXTENDED_PIPE_TIMEOUT_NS) > 0) {
+    bool timed_out = false;
+    while (ReadPipe(pipefd[0], &buffer, length, EXTENDED_PIPE_TIMEOUT_NS, &timed_out) > 0) {
         }
         close(pipefd[0]);
+        if (timed_out) {
+            SDL_free(buffer);
+            buffer = NULL;
+            *length = 0;
+        }
 
     } else {
         SDL_SetError("Could not create pipe");
@@ -676,12 +736,24 @@ bool Wayland_PrimarySelectionOfferHasMIME(SDL_WaylandPrimarySelectionOffer *offe
 void Wayland_DataOfferDestroy(SDL_WaylandDataOffer *offer)
 {
     if (offer) {
+#ifdef SDL_USE_LIBDBUS
+        if (offer->portal_thread) {
+            SDL_WaitThread(offer->portal_thread, NULL);
+        }
+        if (offer->portal_paths) {
+            SDL_DBusContext *dbus = SDL_DBus_GetContext();
+            if (dbus) {
+                dbus->free_string_array(offer->portal_paths);
+            }
+        }
+#endif
         if (offer->callback) {
             wl_callback_destroy(offer->callback);
         }
         if (offer->read_fd >= 0) {
             close(offer->read_fd);
         }
+        SDL_free(offer->drop_buffer);
         wl_data_offer_destroy(offer->offer);
         MIMEDataListFree(&offer->mimes);
         SDL_free(offer);
