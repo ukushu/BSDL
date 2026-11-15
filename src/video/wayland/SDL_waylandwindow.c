@@ -2812,17 +2812,9 @@ static const struct xdg_activation_token_v1_listener xdg_activation_listener = {
  */
 static void Wayland_activate_window(SDL_VideoData *data, SDL_WindowData *target_wind, bool set_serial)
 {
-    SDL_WaylandSeat *seat = data->last_pointer_grab_seat;
-    SDL_WindowData *focus = NULL;
-
-    if (seat) {
-        focus = seat->keyboard.focus;
-        if (!focus) {
-            focus = seat->pointer.focus;
-        }
-    }
-
-    struct wl_surface *requesting_surface = focus ? focus->surface : NULL;
+    SDL_WaylandSeat *seat = data->last_implicit_grab_seat;
+    struct wl_surface *requesting_surface = seat && seat->last_implicit_grab_window ?
+        seat->last_implicit_grab_window->surface : NULL;
 
     if (data->activation_manager) {
         if (target_wind->activation_token) {

@@ -128,6 +128,7 @@ typedef struct SDL_WaylandSeat
     struct wl_list link;
 
     Uint32 last_implicit_grab_serial; // The serial of the last implicit grab event for window activation and selection data.
+    SDL_WindowData *last_implicit_grab_window;
     Uint32 left_button_down_serial;   // Pointer serial required by xdg_toplevel.move during a primary-button drag.
     Uint32 registry_id;               // The ID of the Wayland seat object,
 
@@ -305,6 +306,6 @@ extern void Wayland_DisplayRemoveWindowReferencesFromSeats(SDL_VideoData *displa
  * - Tablet tool down
  * - Tablet tool button down/up
  */
-extern void Wayland_UpdateImplicitGrabSerial(SDL_WaylandSeat *seat, Uint32 serial);
+extern void Wayland_UpdateImplicitGrabSerial(SDL_WaylandSeat *seat, Uint32 serial, SDL_WindowData *window);
 
 #endif // SDL_waylandevents_h_
