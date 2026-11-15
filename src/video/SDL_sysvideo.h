@@ -400,6 +400,7 @@ struct SDL_VideoDevice
 
     // Hit-testing
     bool (*SetWindowHitTest)(SDL_Window *window, bool enabled);
+    bool (*StartWindowMove)(SDL_VideoDevice *_this, SDL_Window *window, const SDL_Point *start_position);
 
     // Tell window that app enabled drag'n'drop events
     void (*AcceptDragAndDrop)(SDL_Window *window, bool accept);

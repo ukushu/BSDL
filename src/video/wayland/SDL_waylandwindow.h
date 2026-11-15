@@ -34,6 +34,8 @@ struct SDL_WindowData
 {
     SDL_Window *sdlwindow;
     SDL_VideoData *waylandData;
+    Uint32 last_window_move_seat_id;
+    Uint32 last_window_move_serial;
     struct wl_surface *surface;
     struct wl_callback *gles_swap_frame_callback;
     struct wl_event_queue *gles_swap_frame_event_queue;
@@ -262,6 +264,7 @@ extern void Wayland_MaximizeWindow(SDL_VideoDevice *_this, SDL_Window *window);
 extern void Wayland_MinimizeWindow(SDL_VideoDevice *_this, SDL_Window *window);
 extern bool Wayland_SetWindowMouseRect(SDL_VideoDevice *_this, SDL_Window *window);
 extern bool Wayland_SetWindowMousePassthrough(SDL_VideoDevice *_this, SDL_Window *window, bool enabled);
+extern bool Wayland_UpdateWindowShape(SDL_VideoDevice *_this, SDL_Window *window, SDL_Surface *shape);
 extern bool Wayland_SetWindowMouseGrab(SDL_VideoDevice *_this, SDL_Window *window, bool grabbed);
 extern bool Wayland_SetWindowKeyboardGrab(SDL_VideoDevice *_this, SDL_Window *window, bool grabbed);
 extern void Wayland_RestoreWindow(SDL_VideoDevice *_this, SDL_Window *window);
@@ -269,6 +272,7 @@ extern void Wayland_SetWindowBordered(SDL_VideoDevice *_this, SDL_Window *window
 extern void Wayland_SetWindowResizable(SDL_VideoDevice *_this, SDL_Window *window, bool resizable);
 extern bool Wayland_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID create_props);
 extern bool Wayland_SetWindowPosition(SDL_VideoDevice *_this, SDL_Window *window);
+extern bool Wayland_StartWindowMove(SDL_VideoDevice *_this, SDL_Window *window, const SDL_Point *start_position);
 extern void Wayland_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window);
 extern void Wayland_SetWindowAspectRatio(SDL_VideoDevice *_this, SDL_Window *window);
 extern void Wayland_SetWindowMinimumSize(SDL_VideoDevice *_this, SDL_Window *window);

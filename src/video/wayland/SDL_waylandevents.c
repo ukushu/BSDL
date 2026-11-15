@@ -1066,6 +1066,15 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
 
     if (state_w) {
         Wayland_UpdateImplicitGrabSerial(seat, serial);
+        if (button == BTN_LEFT) {
+            seat->left_button_down_serial = serial;
+            seat->display->last_pointer_grab_seat = seat;
+        }
+    } else if (button == BTN_LEFT) {
+        seat->left_button_down_serial = 0;
+        if (seat->display->last_pointer_grab_seat == seat) {
+            seat->display->last_pointer_grab_seat = NULL;
+        }
     }
 
     seat->pointer.pending_frame.timestamp_ns = Wayland_GetPointerTimestamp(seat, time);
@@ -2440,6 +2449,10 @@ static const struct wl_keyboard_listener keyboard_listener = {
 
 static void Wayland_SeatDestroyPointer(SDL_WaylandSeat *seat)
 {
+    if (seat->display->last_pointer_grab_seat == seat) {
+        seat->display->last_pointer_grab_seat = NULL;
+    }
+    seat->left_button_down_serial = 0;
     Wayland_CursorStateRelease(&seat->pointer.cursor_state);
 
     // End any active gestures.

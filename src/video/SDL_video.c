@@ -1380,6 +1380,21 @@ bool SDL_SetWindowHitTest(SDL_Window *window, SDL_HitTest callback, void *callba
     return _this->SetWindowHitTest(window, callback != NULL);
 }
 
+bool SDL_StartWindowMove(SDL_Window *window, const SDL_Point *start_position)
+{
+    CHECK_WINDOW_MAGIC(window, false);
+
+    if (!start_position) {
+        return SDL_InvalidParamError("start_position");
+    }
+
+    if (!_this->StartWindowMove) {
+        return SDL_Unsupported();
+    }
+
+    return _this->StartWindowMove(_this, window, start_position);
+}
+
 bool SDL_SetWindowShape(SDL_Window *window, SDL_Surface *shape)
 {
     SDL_PropertiesID props;

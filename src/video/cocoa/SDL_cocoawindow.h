@@ -162,6 +162,7 @@ typedef enum
 @property(nonatomic) bool has_modal_dialog;
 @property(nonatomic) CGFloat gestureMagnification;
 @property(nonatomic) SDL_CocoaTrackpadGestureSession trackpadGestureSession;
+@property(nonatomic, strong) NSEvent *leftMouseDownEvent;
 
 #ifdef SDL_VIDEO_OPENGL_EGL
 @property(nonatomic) EGLSurface egl_surface;
@@ -197,6 +198,7 @@ extern bool Cocoa_SetWindowMousePassthrough(SDL_VideoDevice *_this, SDL_Window *
 extern bool Cocoa_SetWindowMouseGrab(SDL_VideoDevice *_this, SDL_Window *window, bool grabbed);
 extern void Cocoa_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window);
 extern bool Cocoa_SetWindowHitTest(SDL_Window *window, bool enabled);
+extern bool Cocoa_StartWindowMove(SDL_VideoDevice *_this, SDL_Window *window, const SDL_Point *start_position);
 extern void Cocoa_AcceptDragAndDrop(SDL_Window *window, bool accept);
 extern bool Cocoa_FlashWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_FlashOperation operation);
 extern bool Cocoa_SetWindowFocusable(SDL_VideoDevice *_this, SDL_Window *window, bool focusable);

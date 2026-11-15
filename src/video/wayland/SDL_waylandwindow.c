@@ -2812,7 +2812,7 @@ static const struct xdg_activation_token_v1_listener xdg_activation_listener = {
  */
 static void Wayland_activate_window(SDL_VideoData *data, SDL_WindowData *target_wind, bool set_serial)
 {
-    SDL_WaylandSeat *seat = data->last_implicit_grab_seat;
+    SDL_WaylandSeat *seat = data->last_pointer_grab_seat;
     SDL_WindowData *focus = NULL;
 
     if (seat) {
@@ -3134,25 +3134,93 @@ bool Wayland_SetWindowMouseRect(SDL_VideoDevice *_this, SDL_Window *window)
     return true;
 }
 
+bool Wayland_UpdateWindowShape(SDL_VideoDevice *_this, SDL_Window *window, SDL_Surface *shape)
+{
+    (void)_this;
+    SDL_WindowData *data = window->internal;
+    SDL_Surface *stretched = NULL;
+    struct wl_region *region = NULL;
+
+    if (!data || !data->surface) {
+        return SDL_SetError("Wayland window surface is unavailable");
+    }
+
+    if (window->mouse_passthrough) {
+        region = wl_compositor_create_region(data->waylandData->compositor);
+        if (!region) {
+            return SDL_OutOfMemory();
+        }
+    } else if (shape) {
+        if (shape->w != window->w || shape->h != window->h) {
+            stretched = SDL_CreateSurfaceUninitialized(window->w, window->h, SDL_PIXELFORMAT_ARGB32);
+            if (!stretched || !SDL_StretchSurface(shape, NULL, stretched, NULL, SDL_SCALEMODE_LINEAR)) {
+                SDL_DestroySurface(stretched);
+                return false;
+            }
+            shape = stretched;
+        }
+
+        if (!SDL_LockSurface(shape)) {
+            SDL_DestroySurface(stretched);
+            return false;
+        }
+
+        region = wl_compositor_create_region(data->waylandData->compositor);
+        if (!region) {
+            SDL_UnlockSurface(shape);
+            SDL_DestroySurface(stretched);
+            return SDL_OutOfMemory();
+        }
+
+        const SDL_PixelFormatDetails *format = SDL_GetPixelFormatDetails(shape->format);
+        if (!format || !format->Amask || SDL_BYTESPERPIXEL(shape->format) != (int)sizeof(Uint32)) {
+            wl_region_destroy(region);
+            SDL_UnlockSurface(shape);
+            SDL_DestroySurface(stretched);
+            return false;
+        }
+        const Uint8 *pixels = (const Uint8 *)shape->pixels;
+        for (int y = 0; y < shape->h; ++y) {
+            const Uint8 *row = pixels + y * shape->pitch;
+            int run_start = -1;
+            for (int x = 0; x <= shape->w; ++x) {
+                Uint8 alpha = SDL_ALPHA_TRANSPARENT;
+                if (x < shape->w) {
+                    Uint32 pixel;
+                    SDL_memcpy(&pixel, row + x * sizeof(pixel), sizeof(pixel));
+                    alpha = (Uint8)((pixel & format->Amask) >> format->Ashift);
+                }
+                if (alpha != SDL_ALPHA_TRANSPARENT && run_start < 0) {
+                    run_start = x;
+                } else if (alpha == SDL_ALPHA_TRANSPARENT && run_start >= 0) {
+                    wl_region_add(region, run_start, y, x - run_start, 1);
+                    run_start = -1;
+                }
+            }
+        }
+        SDL_UnlockSurface(shape);
+        SDL_DestroySurface(stretched);
+    }
+
+    if (region) {
+        wl_surface_set_input_region(data->surface, region);
+        wl_region_destroy(region);
+    } else {
+        wl_surface_set_input_region(data->surface, NULL);
+    }
+    WAYLAND_wl_display_flush(data->waylandData->display);
+    return true;
+}
+
 bool Wayland_SetWindowMousePassthrough(SDL_VideoDevice *_this, SDL_Window *window, bool enabled)
 {
     SDL_WindowData *data = window->internal;
     if (!data || !data->surface) {
         return SDL_SetError("Wayland window surface is unavailable");
     }
-    if (!enabled) {
-        wl_surface_set_input_region(data->surface, NULL);
-    } else {
-        struct wl_region *region = wl_compositor_create_region(data->waylandData->compositor);
-        if (!region) {
-            return SDL_SetError("Wayland input region creation failed");
-        }
-        wl_region_add(region, 0, 0, 0, 0);
-        wl_surface_set_input_region(data->surface, region);
-        wl_region_destroy(region);
-    }
-    wl_display_flush(data->waylandData->display);
-    return true;
+    SDL_Surface *shape = (SDL_Surface *)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                                               SDL_PROP_WINDOW_SHAPE_POINTER, NULL);
+    return Wayland_UpdateWindowShape(_this, window, shape);
 }
 
 bool Wayland_SetWindowMouseGrab(SDL_VideoDevice *_this, SDL_Window *window, bool grabbed)
@@ -3486,6 +3554,55 @@ bool Wayland_SetWindowPosition(SDL_VideoDevice *_this, SDL_Window *window)
         }
     }
     return SDL_SetError("wayland cannot position non-popup windows");
+}
+
+bool Wayland_StartWindowMove(SDL_VideoDevice *_this, SDL_Window *window, const SDL_Point *start_position)
+{
+    (void)_this;
+    (void)start_position;
+    if (!window || !window->internal) {
+        return SDL_SetError("Window move requires a Wayland window");
+    }
+    SDL_WindowData *wind = window->internal;
+    SDL_VideoData *data = wind->waylandData;
+    Wayland_LockEventThread(data->event_thread_context);
+    SDL_WaylandSeat *seat = data->last_pointer_grab_seat;
+
+    if (!seat || !seat->left_button_down_serial ||
+        !(seat->pointer.buttons_pressed & SDL_BUTTON_MASK(SDL_BUTTON_LEFT)) ||
+        seat->pointer.focus != wind) {
+        Wayland_UnlockEventThread(data->event_thread_context);
+        return false;
+    }
+
+    if (wind->last_window_move_seat_id == seat->registry_id &&
+        wind->last_window_move_serial == seat->left_button_down_serial) {
+        Wayland_UnlockEventThread(data->event_thread_context);
+        return true;
+    }
+
+    bool started = false;
+#ifdef HAVE_LIBDECOR_H
+    if (wind->shell_surface_type == WAYLAND_SHELL_SURFACE_TYPE_LIBDECOR &&
+        wind->shell_surface.libdecor.frame) {
+        libdecor_frame_move(wind->shell_surface.libdecor.frame, seat->wl_seat,
+                            seat->left_button_down_serial);
+        started = true;
+    } else
+#endif
+    if (wind->shell_surface_type == WAYLAND_SHELL_SURFACE_TYPE_XDG_TOPLEVEL &&
+        wind->shell_surface.xdg.toplevel.xdg_toplevel) {
+        xdg_toplevel_move(wind->shell_surface.xdg.toplevel.xdg_toplevel, seat->wl_seat,
+                          seat->left_button_down_serial);
+        started = true;
+    }
+    if (started) {
+        wind->last_window_move_seat_id = seat->registry_id;
+        wind->last_window_move_serial = seat->left_button_down_serial;
+        WAYLAND_wl_display_flush(data->display);
+    }
+    Wayland_UnlockEventThread(data->event_thread_context);
+    return started;
 }
 
 void Wayland_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window)

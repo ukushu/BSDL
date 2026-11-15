@@ -653,6 +653,25 @@ bool X11_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_Properties
         visual = vinfo->visual;
         depth = vinfo->depth;
         X11_XFree(vinfo);
+    } else if (window->flags & SDL_WINDOW_TRANSPARENT) {
+        XVisualInfo template;
+        int visual_count = 0;
+        XVisualInfo *visuals;
+        SDL_zero(template);
+        template.screen = screen;
+        visuals = X11_XGetVisualInfo(display, VisualScreenMask, &template, &visual_count);
+        visual = NULL;
+        depth = 0;
+        for (int i = 0; visuals && i < visual_count; ++i) {
+            if (visuals[i].depth == 32 && SDL_ISPIXELFORMAT_ALPHA(
+                    X11_GetPixelFormatFromVisualInfo(display, &visuals[i]))) {
+                visual = visuals[i].visual;
+                depth = visuals[i].depth;
+                break;
+            }
+        }
+        if (visuals) X11_XFree(visuals);
+        if (!visual) return SDL_SetError("Couldn't find an alpha X11 visual for Vulkan window");
     } else
 #endif
     {
