@@ -3175,19 +3175,20 @@ bool Wayland_UpdateWindowShape(SDL_VideoDevice *_this, SDL_Window *window, SDL_S
         for (int y = 0; y < shape->h; ++y) {
             const Uint8 *row = pixels + y * shape->pitch;
             int run_start = -1;
-            for (int x = 0; x <= shape->w; ++x) {
-                Uint8 alpha = SDL_ALPHA_TRANSPARENT;
-                if (x < shape->w) {
-                    Uint32 pixel;
-                    SDL_memcpy(&pixel, row + x * sizeof(pixel), sizeof(pixel));
-                    alpha = (Uint8)((pixel & format->Amask) >> format->Ashift);
-                }
-                if (alpha != SDL_ALPHA_TRANSPARENT && run_start < 0) {
-                    run_start = x;
-                } else if (alpha == SDL_ALPHA_TRANSPARENT && run_start >= 0) {
+            for (int x = 0; x < shape->w; ++x) {
+                Uint32 pixel;
+                SDL_memcpy(&pixel, row + x * sizeof(pixel), sizeof(pixel));
+                if ((pixel & format->Amask) != 0) {
+                    if (run_start < 0) {
+                        run_start = x;
+                    }
+                } else if (run_start >= 0) {
                     wl_region_add(region, run_start, y, x - run_start, 1);
                     run_start = -1;
                 }
+            }
+            if (run_start >= 0) {
+                wl_region_add(region, run_start, y, shape->w - run_start, 1);
             }
         }
         SDL_UnlockSurface(shape);
