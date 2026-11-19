@@ -566,6 +566,8 @@ _SDL_HasEvents
 _SDL_HasGamepad
 _SDL_HasJoystick
 _SDL_HasKeyboard
+_SDL_RegisterGlobalHotKey
+_SDL_UnregisterGlobalHotKey
 _SDL_HasLASX
 _SDL_HasLSX
 _SDL_HasMMX
@@ -1318,3 +1320,7 @@ _SDL_GetAudioDeviceProperties
 _SDL_SetSoftwareRendererWindow
 _SDL_SetSoftwareRendererSurface
 _SDL_EncodeURL
+_SDL_GetTrayClickPosition
+_SDL_GetTrayClickActivationToken
+_SDL_SetTrayEntryShortcut
+_SDL_GetTrayRect

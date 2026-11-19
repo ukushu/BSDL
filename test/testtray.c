@@ -138,24 +138,28 @@ static void SDLCALL set_entry_enabled(void *ptr, SDL_TrayEntry *entry)
 {
     SDL_TrayEntry *target = (SDL_TrayEntry *)ptr;
     SDL_SetTrayEntryEnabled(target, true);
+    SDL_assert(SDL_GetTrayEntryEnabled(target));
 }
 
 static void SDLCALL set_entry_disabled(void *ptr, SDL_TrayEntry *entry)
 {
     SDL_TrayEntry *target = (SDL_TrayEntry *)ptr;
     SDL_SetTrayEntryEnabled(target, false);
+    SDL_assert(!SDL_GetTrayEntryEnabled(target));
 }
 
 static void SDLCALL set_entry_checked(void *ptr, SDL_TrayEntry *entry)
 {
     SDL_TrayEntry *target = (SDL_TrayEntry *)ptr;
     SDL_SetTrayEntryChecked(target, true);
+    SDL_assert(SDL_GetTrayEntryChecked(target));
 }
 
 static void SDLCALL set_entry_unchecked(void *ptr, SDL_TrayEntry *entry)
 {
     SDL_TrayEntry *target = (SDL_TrayEntry *)ptr;
     SDL_SetTrayEntryChecked(target, false);
+    SDL_assert(!SDL_GetTrayEntryChecked(target));
 }
 
 static void SDLCALL remove_entry(void *ptr, SDL_TrayEntry *entry)
@@ -651,6 +655,18 @@ int main(int argc, char **argv)
 
     SDL_TrayEntry *entry_quit = SDL_InsertTrayEntryAt(menu, -1, "Quit", SDL_TRAYENTRY_BUTTON);
     CHECK(entry_quit);
+    char label_copy_check[] = "Quit";
+    SDL_SetTrayEntryLabel(entry_quit, label_copy_check);
+    SDL_memset(label_copy_check, 'x', sizeof(label_copy_check) - 1);
+    SDL_assert(SDL_strcmp(SDL_GetTrayEntryLabel(entry_quit), "Quit") == 0);
+    SDL_SetTrayEntryLabel(entry_quit, NULL);
+    SDL_assert(SDL_strcmp(SDL_GetTrayEntryLabel(entry_quit), "Quit") == 0);
+
+    SDL_TrayEntry *entry_separator = SDL_InsertTrayEntryAt(menu, -1, NULL, SDL_TRAYENTRY_BUTTON);
+    CHECK(entry_separator);
+    SDL_assert(SDL_GetTrayEntryLabel(entry_separator) == NULL);
+    SDL_SetTrayEntryLabel(entry_separator, "Not a separator");
+    SDL_assert(SDL_GetTrayEntryLabel(entry_separator) == NULL);
 
     SDL_TrayEntry *entry_close = SDL_InsertTrayEntryAt(menu, -1, "Destroy trays", SDL_TRAYENTRY_BUTTON);
     CHECK(entry_close);

@@ -1661,6 +1661,10 @@ extern SDL_DECLSPEC SDL_Window * SDLCALL SDL_GetWindowParent(SDL_Window *window)
  * client-side decorations such as shadows or invisible resize borders extend
  * beyond the visible frame (see docs/README-wayland.md for details).
  *
+ * - `SDL_PROP_WINDOW_WAYLAND_ACTIVATION_TOKEN_STRING`: an externally supplied
+ *   xdg-activation token. Set this before SDL_ShowWindow or SDL_RaiseWindow to
+ *   request activation; it is consumed once the request is submitted. The
+ *   compositor decides whether to grant focus. Supported since SDL 3.6.0.
  * - `SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER`: the wl_display associated with
  *   the window
  * - `SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER`: the wl_surface associated with
@@ -1758,6 +1762,7 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetWindowProperties(SDL_Window 
 #define SDL_PROP_WINDOW_WIN32_HWND_POINTER                          "SDL.window.win32.hwnd"
 #define SDL_PROP_WINDOW_WIN32_HDC_POINTER                           "SDL.window.win32.hdc"
 #define SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER                      "SDL.window.win32.instance"
+#define SDL_PROP_WINDOW_WAYLAND_ACTIVATION_TOKEN_STRING             "SDL.window.wayland.activation_token"
 #define SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER                     "SDL.window.wayland.display"
 #define SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER                     "SDL.window.wayland.surface"
 #define SDL_PROP_WINDOW_WAYLAND_LAYER_SURFACE_POINTER               "SDL.window.wayland.layer_surface"
@@ -2797,6 +2802,21 @@ extern SDL_DECLSPEC bool SDLCALL SDL_SetWindowMouseRect(SDL_Window *window, cons
  * \sa SDL_SetWindowMouseGrab
  */
 extern SDL_DECLSPEC const SDL_Rect * SDLCALL SDL_GetWindowMouseRect(SDL_Window *window);
+
+/**
+ * Set whether mouse input on a window is passed through to windows below it.
+ * The window remains visible and keeps receiving rendered updates.
+ *
+ * \param window the window to update.
+ * \param enabled true to pass mouse input through, false to receive it normally.
+ * \returns true on success or false on failure; call SDL_GetError() for more
+ *          information.
+ *
+ * \threadsafety This function should only be called on the main thread.
+ *
+ * \since This function is available since SDL 3.6.0.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_SetWindowMousePassthrough(SDL_Window *window, bool enabled);
 
 /**
  * Set the opacity for a window.

@@ -37,6 +37,7 @@
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_surface.h>
 #include <SDL3/SDL_video.h>
+#include <SDL3/SDL_keycode.h>
 
 #include <SDL3/SDL_begin_code.h>
 /* Set up for C function definitions, even when using C++ */
@@ -68,9 +69,11 @@ typedef struct SDL_TrayEntry SDL_TrayEntry;
 /**
  * Flags that control the creation of system tray entries.
  *
- * Some of these flags are required; exactly one of them must be specified at
- * the time a tray entry is created. Other flags are optional; zero or more of
- * those can be OR'ed together with the required flag.
+ * For entries with a label, exactly one of SDL_TRAYENTRY_BUTTON,
+ * SDL_TRAYENTRY_CHECKBOX, or SDL_TRAYENTRY_SUBMENU must be specified when the
+ * entry is created. Separators (entries with a NULL label) do not need a type
+ * flag. Other flags are optional; zero or more of those can be OR'ed together
+ * with the required type flag.
  *
  * \since This datatype is available since SDL 3.2.0.
  *
@@ -106,12 +109,80 @@ typedef void (SDLCALL *SDL_TrayCallback)(void *userdata, SDL_TrayEntry *entry);
  * \returns true to show the tray menu after the callback returns, false to
  *          skip showing the menu. This return value is only used for left and
  *          right click callbacks; other mouse events ignore the return value.
+ *          The host controls when it opens a menu, so Linux StatusNotifierItem
+ *          hosts may ignore this value when presenting their exported menu.
  *
  * \since This datatype is available since SDL 3.6.0.
  *
  * \sa SDL_CreateTrayWithProperties
  */
 typedef bool (SDLCALL *SDL_TrayClickCallback)(void *userdata, SDL_Tray *tray);
+
+/**
+ * Gets the screen position supplied for the current tray click callback.
+ *
+ * The coordinates are a placement hint in the host desktop's screen coordinate
+ * space. They may be negative on multi-display desktops. Not all hosts supply
+ * a position, and Wayland does not generally allow absolute window placement.
+ * Call this inside SDL_TrayClickCallback, before returning or destroying tray.
+ * For an application-rendered menu, return false from the callback and create
+ * or raise its window synchronously to use any supplied Wayland activation token.
+ * On Wayland, an interactive popup must have an application window as its
+ * parent; SDL supports popup children of custom layer-shell parent windows.
+ * The coordinates returned here remain a placement hint and do not position
+ * an unparented Wayland toplevel.
+ * For deferred presentation, copy SDL_GetTrayClickActivationToken() and set
+ * SDL_PROP_WINDOW_WAYLAND_ACTIVATION_TOKEN_STRING before showing or raising it.
+ *
+ * \param tray the tray whose click is being handled.
+ * \param x a pointer filled with the horizontal coordinate.
+ * \param y a pointer filled with the vertical coordinate.
+ * \returns true if a position was supplied, or false if unavailable; outputs
+ *          are unchanged on false. Call SDL_GetError() for invalid arguments.
+ *
+ * \threadsafety This function should only be called on the main thread.
+ * \since This function is available since SDL 3.6.0.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetTrayClickPosition(SDL_Tray *tray, int *x, int *y);
+
+/**
+ * Gets the activation token supplied for the current tray click callback.
+ *
+ * The returned string is borrowed and valid only until the callback returns.
+ * Copy it if the menu window will be presented later, then set the window's
+ * SDL_PROP_WINDOW_WAYLAND_ACTIVATION_TOKEN_STRING before showing or raising it.
+ * A token is a request to the compositor; focus is not guaranteed.
+ *
+ * \param tray the tray whose click is being handled.
+ * \returns the token, or NULL if unavailable or outside its click callback.
+ * \threadsafety This function should only be called on the main thread.
+ * \since This function is available since SDL 3.6.0.
+ */
+extern SDL_DECLSPEC const char * SDLCALL SDL_GetTrayClickActivationToken(SDL_Tray *tray);
+
+/**
+ * Gets the screen rectangle occupied by a system tray icon.
+ *
+ * Coordinates use the same screen space as SDL_GetGlobalMouseState() and may
+ * be negative on multi-display desktops. The rectangle is a placement hint;
+ * not all platforms expose tray icon geometry (including StatusNotifier
+ * hosts on Linux and Windows versions before Windows 7). On platforms where
+ * it is unavailable, this returns false without changing `rect`. Use
+ * SDL_GetTrayClickPosition() inside a click callback for a click-specific
+ * placement hint.
+ *
+ * \param tray the tray icon to query.
+ * \param rect a pointer filled with the icon rectangle.
+ * \returns true if the rectangle was available, or false if unavailable; on
+ *          failure, outputs are unchanged. Call SDL_GetError() for invalid
+ *          arguments.
+ *
+ * \threadsafety This function should only be called on the main thread.
+ * \since This function is available since SDL 3.6.0.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetTrayRect(SDL_Tray *tray, SDL_Rect *rect);
+
+
 
 /**
  * Create an icon to be placed in the operating system's tray, or equivalent.
@@ -157,6 +228,14 @@ extern SDL_DECLSPEC SDL_Tray * SDLCALL SDL_CreateTray(SDL_Surface *icon, const c
  *
  * - `SDL_PROP_TRAY_CREATE_ICON_POINTER`: an SDL_Surface to be used as the
  *   tray icon. May be NULL.
+ * - `SDL_PROP_TRAY_CREATE_ICON_IS_TEMPLATE_BOOLEAN`: whether the icon should
+ *   be treated as a template image by platforms that support template icons.
+ *   Defaults to false. Supported on macOS; ignored elsewhere.
+ * - `SDL_PROP_TRAY_CREATE_ICON_WIDTH_NUMBER` and
+ *   `SDL_PROP_TRAY_CREATE_ICON_HEIGHT_NUMBER`: the logical icon size in points
+ *   on macOS. Both must be positive integers up to INT_MAX, or both zero to
+ *   use the platform's default sizing behavior. Defaults to zero. Retained by
+ *   SDL_SetTrayIcon; ignored elsewhere.
  * - `SDL_PROP_TRAY_CREATE_TOOLTIP_STRING`: a tooltip to be displayed when the
  *   mouse hovers the icon in UTF-8 encoding. Not supported on all platforms.
  *   May be NULL.
@@ -189,6 +268,9 @@ extern SDL_DECLSPEC SDL_Tray * SDLCALL SDL_CreateTray(SDL_Surface *icon, const c
 extern SDL_DECLSPEC SDL_Tray * SDLCALL SDL_CreateTrayWithProperties(SDL_PropertiesID props);
 
 #define SDL_PROP_TRAY_CREATE_ICON_POINTER                 "SDL.tray.create.icon"
+#define SDL_PROP_TRAY_CREATE_ICON_IS_TEMPLATE_BOOLEAN     "SDL.tray.create.icon_is_template"
+#define SDL_PROP_TRAY_CREATE_ICON_WIDTH_NUMBER            "SDL.tray.create.icon_width"
+#define SDL_PROP_TRAY_CREATE_ICON_HEIGHT_NUMBER           "SDL.tray.create.icon_height"
 #define SDL_PROP_TRAY_CREATE_TOOLTIP_STRING               "SDL.tray.create.tooltip"
 #define SDL_PROP_TRAY_CREATE_USERDATA_POINTER             "SDL.tray.create.userdata"
 #define SDL_PROP_TRAY_CREATE_LEFTCLICK_CALLBACK_POINTER   "SDL.tray.create.leftclick_callback"
@@ -426,6 +508,31 @@ extern SDL_DECLSPEC void SDLCALL SDL_SetTrayEntryLabel(SDL_TrayEntry *entry, con
 extern SDL_DECLSPEC const char * SDLCALL SDL_GetTrayEntryLabel(SDL_TrayEntry *entry);
 
 /**
+ * Sets physical keyboard shortcut metadata for a tray menu entry.
+ *
+ * This only sends shortcut metadata; it does not register or activate it.
+ * Linux tray hosts may display or handle it through the D-Bus menu protocol.
+ * That protocol carries key names rather than physical scancodes, so the Linux
+ * backend resolves the scancode through the active keyboard layout when it
+ * publishes the shortcut. Whether or how a host uses it still depends on the
+ * host. Other platforms ignore it. The scancode passed here is a physical key
+ * identifier and is independent of the active keyboard layout.
+ *
+ * Pass SDL_SCANCODE_UNKNOWN and SDL_KMOD_NONE to clear the shortcut. Only
+ * Control, Alt, Shift, and GUI modifiers are supported.
+ *
+ * \param entry the tray entry to update.
+ * \param scancode the physical key to display.
+ * \param mod the modifiers to display.
+ *
+ * \threadsafety This function should only be called on the main thread.
+ * \since This function is available since SDL 3.6.0.
+ *
+ * \sa SDL_InsertTrayEntryAt
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_SetTrayEntryShortcut(SDL_TrayEntry *entry, SDL_Scancode scancode, SDL_Keymod mod);
+
+/**
  * Sets whether or not an entry is checked.
  *
  * The entry must have been created with the SDL_TRAYENTRY_CHECKBOX flag.
@@ -501,7 +608,7 @@ extern SDL_DECLSPEC bool SDLCALL SDL_GetTrayEntryEnabled(SDL_TrayEntry *entry);
  * Sets a callback to be invoked when the entry is selected.
  *
  * \param entry the entry to be updated.
- * \param callback a callback to be invoked when the entry is selected.
+ * \param callback a callback to be invoked when the entry is selected, or NULL to remove the callback.
  * \param userdata an optional pointer to pass extra data to the callback when
  *                 it will be invoked.
  *

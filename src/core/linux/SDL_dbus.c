@@ -174,10 +174,16 @@ static bool LoadDBUSLibrary(void)
 }
 
 static SDL_InitState dbus_init;
+static int dbus_dispatch_depth;
+static bool dbus_quit_pending;
 
 void SDL_DBus_Init(void)
 {
     static bool is_dbus_available = true;
+
+    if (dbus_dispatch_depth > 0 && dbus_quit_pending && dbus.session_conn) {
+        dbus_quit_pending = false;
+    }
 
     if (!is_dbus_available) {
         return; // don't keep trying if this fails.
@@ -224,6 +230,12 @@ error:
 
 void SDL_DBus_Quit(void)
 {
+    if (dbus_dispatch_depth > 0) {
+        dbus_quit_pending = true;
+        return;
+    }
+
+    dbus_quit_pending = false;
     if (!SDL_ShouldQuit(&dbus_init)) {
         return;
     }
@@ -257,6 +269,23 @@ void SDL_DBus_Quit(void)
     }
 
     SDL_SetInitialized(&dbus_init, false);
+}
+
+DBusDispatchStatus SDL_DBus_ConnectionDispatch(SDL_DBusContext *ctx, DBusConnection *conn)
+{
+    DBusDispatchStatus status;
+
+    ++dbus_dispatch_depth;
+    ctx->connection_ref(conn);
+    status = ctx->connection_dispatch(conn);
+    ctx->connection_unref(conn);
+    --dbus_dispatch_depth;
+
+    if (dbus_dispatch_depth == 0 && dbus_quit_pending) {
+        SDL_DBus_Quit();
+    }
+
+    return status;
 }
 
 SDL_DBusContext *SDL_DBus_GetContext(void)
@@ -1056,6 +1085,88 @@ static SDL_DBusMenuItem *MenuGetItemById(SDL_ListNode *menu, dbus_int32_t id)
     return NULL;
 }
 
+static void MenuAppendShortcutValue(SDL_DBusContext *ctx, SDL_MenuItem *item, DBusMessageIter *variant_iter)
+{
+    DBusMessageIter shortcut_iter;
+
+    ctx->message_iter_open_container(variant_iter, DBUS_TYPE_ARRAY, "as", &shortcut_iter);
+    if (item->shortcut_scancode != SDL_SCANCODE_UNKNOWN) {
+        DBusMessageIter keypress_iter;
+        const char *modifier;
+        const char *key_name;
+
+        ctx->message_iter_open_container(&shortcut_iter, DBUS_TYPE_ARRAY, "s", &keypress_iter);
+        if (item->shortcut_modifiers & SDL_KMOD_CTRL) {
+            modifier = "Control";
+            ctx->message_iter_append_basic(&keypress_iter, DBUS_TYPE_STRING, &modifier);
+        }
+        if (item->shortcut_modifiers & SDL_KMOD_ALT) {
+            modifier = "Alt";
+            ctx->message_iter_append_basic(&keypress_iter, DBUS_TYPE_STRING, &modifier);
+        }
+        if (item->shortcut_modifiers & SDL_KMOD_SHIFT) {
+            modifier = "Shift";
+            ctx->message_iter_append_basic(&keypress_iter, DBUS_TYPE_STRING, &modifier);
+        }
+        if (item->shortcut_modifiers & SDL_KMOD_GUI) {
+            modifier = "Super";
+            ctx->message_iter_append_basic(&keypress_iter, DBUS_TYPE_STRING, &modifier);
+        }
+        switch (item->shortcut_scancode) {
+        case SDL_SCANCODE_BACKSPACE: key_name = "BackSpace"; break;
+        case SDL_SCANCODE_CAPSLOCK: key_name = "Caps_Lock"; break;
+        case SDL_SCANCODE_NUMLOCKCLEAR: key_name = "Num_Lock"; break;
+        case SDL_SCANCODE_PRINTSCREEN: key_name = "Print"; break;
+        case SDL_SCANCODE_PAGEUP: key_name = "Page_Up"; break;
+        case SDL_SCANCODE_PAGEDOWN: key_name = "Page_Down"; break;
+        case SDL_SCANCODE_SCROLLLOCK: key_name = "Scroll_Lock"; break;
+        case SDL_SCANCODE_KP_0: key_name = "KP_0"; break;
+        case SDL_SCANCODE_KP_1: key_name = "KP_1"; break;
+        case SDL_SCANCODE_KP_2: key_name = "KP_2"; break;
+        case SDL_SCANCODE_KP_3: key_name = "KP_3"; break;
+        case SDL_SCANCODE_KP_4: key_name = "KP_4"; break;
+        case SDL_SCANCODE_KP_5: key_name = "KP_5"; break;
+        case SDL_SCANCODE_KP_6: key_name = "KP_6"; break;
+        case SDL_SCANCODE_KP_7: key_name = "KP_7"; break;
+        case SDL_SCANCODE_KP_8: key_name = "KP_8"; break;
+        case SDL_SCANCODE_KP_9: key_name = "KP_9"; break;
+        case SDL_SCANCODE_KP_DIVIDE: key_name = "KP_Divide"; break;
+        case SDL_SCANCODE_KP_MULTIPLY: key_name = "KP_Multiply"; break;
+        case SDL_SCANCODE_KP_MINUS: key_name = "KP_Subtract"; break;
+        case SDL_SCANCODE_KP_PLUS: key_name = "KP_Add"; break;
+        case SDL_SCANCODE_KP_ENTER: key_name = "KP_Enter"; break;
+        case SDL_SCANCODE_KP_PERIOD: key_name = "KP_Decimal"; break;
+        case SDL_SCANCODE_KP_EQUALS: key_name = "KP_Equal"; break;
+        case SDL_SCANCODE_KP_COMMA: key_name = "KP_Separator"; break;
+        default: {
+            // D-Bus carries key symbols, so resolve the physical scancode through the active layout.
+            const SDL_Keycode keycode = SDL_GetKeyFromScancode(item->shortcut_scancode, item->shortcut_modifiers, false);
+            key_name = SDL_GetKeyName(keycode);
+            if (!key_name[0]) {
+                key_name = SDL_GetScancodeName(item->shortcut_scancode);
+            }
+            break;
+        }
+        }
+        ctx->message_iter_append_basic(&keypress_iter, DBUS_TYPE_STRING, &key_name);
+        ctx->message_iter_close_container(&shortcut_iter, &keypress_iter);
+    }
+    ctx->message_iter_close_container(variant_iter, &shortcut_iter);
+}
+
+static void MenuAppendShortcutProperty(SDL_DBusContext *ctx, SDL_MenuItem *item, DBusMessageIter *dict_iter)
+{
+    DBusMessageIter entry_iter, variant_iter;
+    const char *key = "shortcut";
+
+    ctx->message_iter_open_container(dict_iter, DBUS_TYPE_DICT_ENTRY, NULL, &entry_iter);
+    ctx->message_iter_append_basic(&entry_iter, DBUS_TYPE_STRING, &key);
+    ctx->message_iter_open_container(&entry_iter, DBUS_TYPE_VARIANT, "aas", &variant_iter);
+    MenuAppendShortcutValue(ctx, item, &variant_iter);
+    ctx->message_iter_close_container(&entry_iter, &variant_iter);
+    ctx->message_iter_close_container(dict_iter, &entry_iter);
+}
+
 static void MenuAppendItemProperties(SDL_DBusContext *ctx, SDL_DBusMenuItem *dbus_item, DBusMessageIter *dict_iter)
 {
     SDL_MenuItem *item;
@@ -1125,6 +1236,8 @@ static void MenuAppendItemProperties(SDL_DBusContext *ctx, SDL_DBusMenuItem *dbu
     ctx->message_iter_append_basic(&variant_iter, DBUS_TYPE_INT32, &value_int);
     ctx->message_iter_close_container(&entry_iter, &variant_iter);
     ctx->message_iter_close_container(dict_iter, &entry_iter);
+
+    MenuAppendShortcutProperty(ctx, item, dict_iter);
 
     key = "children-display";
     value = item->sub_menu ? "submenu" : "";
@@ -1200,6 +1313,9 @@ static DBusHandlerResult MenuHandleGetLayout(SDL_DBusContext *ctx, SDL_ListNode 
     }
 
     reply = ctx->message_new_method_return(msg);
+    if (!reply) {
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
     ctx->message_iter_init_append(reply, &reply_iter);
 
     revision = 0;
@@ -1330,12 +1446,26 @@ static DBusHandlerResult MenuHandleEvent(SDL_DBusContext *ctx, SDL_ListNode *men
     DBusMessage *reply;
     const char *event_id;
     DBusMessageIter args;
-    Uint32 id;
+    dbus_int32_t id;
+    dbus_uint32_t timestamp;
 
     ctx->message_iter_init(msg, &args);
+    if (ctx->message_iter_get_arg_type(&args) != DBUS_TYPE_INT32) {
+        goto invalid_args;
+    }
     ctx->message_iter_get_basic(&args, &id);
-    ctx->message_iter_next(&args);
+    if (!ctx->message_iter_next(&args) || ctx->message_iter_get_arg_type(&args) != DBUS_TYPE_STRING) {
+        goto invalid_args;
+    }
     ctx->message_iter_get_basic(&args, &event_id);
+    if (!ctx->message_iter_next(&args) || ctx->message_iter_get_arg_type(&args) != DBUS_TYPE_VARIANT ||
+        !ctx->message_iter_next(&args) || ctx->message_iter_get_arg_type(&args) != DBUS_TYPE_UINT32) {
+        goto invalid_args;
+    }
+    ctx->message_iter_get_basic(&args, &timestamp);
+    if (ctx->message_iter_next(&args)) {
+        goto invalid_args;
+    }
 
     item = NULL;
     dbus_item = NULL;
@@ -1345,10 +1475,13 @@ static DBusHandlerResult MenuHandleEvent(SDL_DBusContext *ctx, SDL_ListNode *men
     }
 
     reply = ctx->message_new_method_return(msg);
+    if (!reply) {
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
     ctx->connection_send(conn, reply, NULL);
     ctx->message_unref(reply);
 
-    if (item) {
+    if (item && !(item->flags & SDL_MENU_ITEM_FLAGS_DISABLED)) {
         if (item->type == SDL_MENU_ITEM_TYPE_CHECKBOX) {
             item->flags ^= SDL_MENU_ITEM_FLAGS_CHECKED;
             SDL_DBus_UpdateMenu(ctx, conn, menu, NULL, NULL, NULL, SDL_DBUS_UPDATE_MENU_FLAG_DO_NOT_REPLACE);
@@ -1360,6 +1493,14 @@ static DBusHandlerResult MenuHandleEvent(SDL_DBusContext *ctx, SDL_ListNode *men
     }
 
     return DBUS_HANDLER_RESULT_HANDLED;
+
+invalid_args:
+    reply = ctx->message_new_error(msg, DBUS_ERROR_INVALID_ARGS, "Expected item id, event name, variant data and timestamp");
+    if (reply) {
+        ctx->connection_send(conn, reply, NULL);
+        ctx->message_unref(reply);
+    }
+    return DBUS_HANDLER_RESULT_HANDLED;
 }
 
 static DBusHandlerResult MenuHandleEventGroup(SDL_DBusContext *ctx, SDL_ListNode *menu, DBusConnection *conn, DBusMessage *msg)
@@ -1367,6 +1508,36 @@ static DBusHandlerResult MenuHandleEventGroup(SDL_DBusContext *ctx, SDL_ListNode
     DBusMessage *reply;
     DBusMessageIter reply_iter, id_errors_iter;
     DBusMessageIter args, array_iter;
+
+    ctx->connection_ref(conn);
+    reply = ctx->message_new_method_return(msg);
+    if (!reply) {
+        ctx->connection_unref(conn);
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    ctx->message_iter_init_append(reply, &reply_iter);
+    ctx->message_iter_open_container(&reply_iter, DBUS_TYPE_ARRAY, "i", &id_errors_iter);
+    ctx->message_iter_init(msg, &args);
+    if (ctx->message_iter_get_arg_type(&args) == DBUS_TYPE_ARRAY) {
+        ctx->message_iter_recurse(&args, &array_iter);
+        while (ctx->message_iter_get_arg_type(&array_iter) == DBUS_TYPE_STRUCT) {
+            DBusMessageIter struct_iter;
+            ctx->message_iter_recurse(&array_iter, &struct_iter);
+            if (ctx->message_iter_get_arg_type(&struct_iter) == DBUS_TYPE_INT32) {
+                dbus_int32_t id;
+                ctx->message_iter_get_basic(&struct_iter, &id);
+                if (!MenuGetItemById(menu, id)) {
+                    ctx->message_iter_append_basic(&id_errors_iter, DBUS_TYPE_INT32, &id);
+                }
+            }
+            if (!ctx->message_iter_next(&array_iter)) {
+                break;
+            }
+        }
+    }
+    ctx->message_iter_close_container(&reply_iter, &id_errors_iter);
+    ctx->connection_send(conn, reply, NULL);
+    ctx->message_unref(reply);
 
     ctx->message_iter_init(msg, &args);
     if (ctx->message_iter_get_arg_type(&args) == DBUS_TYPE_ARRAY) {
@@ -1387,10 +1558,17 @@ static DBusHandlerResult MenuHandleEventGroup(SDL_DBusContext *ctx, SDL_ListNode
                         SDL_DBusMenuItem *dbus_item;
                         SDL_MenuItem *item;
 
+                        void *current_menu = NULL;
+                        // A previous callback may have destroyed or replaced the menu.
+                        if (!ctx->connection_get_is_connected(conn) ||
+                            !ctx->connection_get_object_path_data(conn, DBUS_MENU_OBJECT_PATH, &current_menu) || !current_menu) {
+                            break;
+                        }
+                        menu = current_menu;
                         dbus_item = MenuGetItemById(menu, id);
                         item = (SDL_MenuItem *)dbus_item;
 
-                        if (item) {
+                        if (item && !(item->flags & SDL_MENU_ITEM_FLAGS_DISABLED)) {
                             if (item->type == SDL_MENU_ITEM_TYPE_CHECKBOX) {
                                 item->flags ^= SDL_MENU_ITEM_FLAGS_CHECKED;
                                 SDL_DBus_UpdateMenu(ctx, conn, menu, NULL, NULL, NULL, SDL_DBUS_UPDATE_MENU_FLAG_DO_NOT_REPLACE);
@@ -1407,12 +1585,7 @@ static DBusHandlerResult MenuHandleEventGroup(SDL_DBusContext *ctx, SDL_ListNode
         }
     }
 
-    reply = ctx->message_new_method_return(msg);
-    ctx->message_iter_init_append(reply, &reply_iter);
-    ctx->message_iter_open_container(&reply_iter, DBUS_TYPE_ARRAY, "i", &id_errors_iter);
-    ctx->message_iter_close_container(&reply_iter, &id_errors_iter);
-    ctx->connection_send(conn, reply, NULL);
-    ctx->message_unref(reply);
+    ctx->connection_unref(conn);
     return DBUS_HANDLER_RESULT_HANDLED;
 }
 
@@ -1448,12 +1621,17 @@ static DBusHandlerResult MenuHandleGetProperty(SDL_DBusContext *ctx, SDL_ListNod
         DBusMessage *error;
 
         error = ctx->message_new_error(msg, "com.canonical.dbusmenu.Error", "Item not found");
-        ctx->connection_send(conn, error, NULL);
-        ctx->message_unref(error);
+        if (error) {
+            ctx->connection_send(conn, error, NULL);
+            ctx->message_unref(error);
+        }
         return DBUS_HANDLER_RESULT_HANDLED;
     }
 
     reply = ctx->message_new_method_return(msg);
+    if (!reply) {
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
     ctx->message_iter_init_append(reply, &iter);
     if (!SDL_strcmp(property, "label")) {
         val = item->utf8 ? item->utf8 : "";
@@ -1492,6 +1670,10 @@ static DBusHandlerResult MenuHandleGetProperty(SDL_DBusContext *ctx, SDL_ListNod
         int_val = (item->flags & SDL_MENU_ITEM_FLAGS_CHECKED) ? 1 : 0;
         ctx->message_iter_open_container(&iter, DBUS_TYPE_VARIANT, "i", &variant_iter);
         ctx->message_iter_append_basic(&variant_iter, DBUS_TYPE_INT32, &int_val);
+        ctx->message_iter_close_container(&iter, &variant_iter);
+    } else if (!SDL_strcmp(property, "shortcut")) {
+        ctx->message_iter_open_container(&iter, DBUS_TYPE_VARIANT, "aas", &variant_iter);
+        MenuAppendShortcutValue(ctx, item, &variant_iter);
         ctx->message_iter_close_container(&iter, &variant_iter);
     } else if (!SDL_strcmp(property, "children-display")) {
         val = item->sub_menu ? "submenu" : "";
@@ -1551,6 +1733,9 @@ static DBusHandlerResult MenuHandleGetGroupProperties(SDL_DBusContext *ctx, SDL_
     }
 
     reply = ctx->message_new_method_return(msg);
+    if (!reply) {
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
     ctx->message_iter_init_append(reply, &iter);
     ctx->message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "(ia{sv})", &reply_array_iter);
 
@@ -1626,6 +1811,8 @@ static DBusHandlerResult MenuHandleGetGroupProperties(SDL_DBusContext *ctx, SDL_
                         ctx->message_iter_append_basic(&variant_iter, DBUS_TYPE_INT32, &int_val);
                         ctx->message_iter_close_container(&entry_iter, &variant_iter);
                         ctx->message_iter_close_container(&dict_iter, &entry_iter);
+                    } else if (!SDL_strcmp(prop, "shortcut")) {
+                        MenuAppendShortcutProperty(ctx, item, &dict_iter);
                     } else if (!SDL_strcmp(prop, "children-display")) {
                         val = (item->sub_menu) ? "submenu" : "";
                         ctx->message_iter_open_container(&dict_iter, DBUS_TYPE_DICT_ENTRY, NULL, &entry_iter);
@@ -1709,10 +1896,16 @@ SDL_MenuItem *SDL_DBus_CreateMenuItem(void)
 {
     SDL_DBusMenuItem *item;
     item = SDL_malloc(sizeof(SDL_DBusMenuItem));
+    if (!item) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
     item->id = 0;
     item->revision = 0;
     item->cb = NULL;
     item->cbdata = NULL;
+    item->_parent.shortcut_scancode = SDL_SCANCODE_UNKNOWN;
+    item->_parent.shortcut_modifiers = SDL_KMOD_NONE;
     return (SDL_MenuItem *)item;
 }
 
@@ -1742,30 +1935,99 @@ static DBusHandlerResult MenuMessageHandler(DBusConnection *conn, DBusMessage *m
         return MenuHandleEventGroup(ctx, menu, conn, msg);
     } else if (ctx->message_is_method_call(msg, DBUS_MENU_INTERFACE, "AboutToShow")) {
         DBusMessage *reply;
+        DBusMessageIter args;
+        dbus_int32_t id;
         dbus_bool_t need_update;
+        bool valid_id;
 
-        if (item->cb) {
-            item->cb(menu, item->cbdata);
+        valid_id = ctx->message_iter_init(msg, &args) &&
+                   ctx->message_iter_get_arg_type(&args) == DBUS_TYPE_INT32;
+        if (valid_id) {
+            ctx->message_iter_get_basic(&args, &id);
+            valid_id = !ctx->message_iter_next(&args);
+        }
+        if (!valid_id) {
+            reply = ctx->message_new_error(msg, DBUS_ERROR_INVALID_ARGS, "Expected one item id");
+            if (reply) {
+                ctx->connection_send(conn, reply, NULL);
+                ctx->message_unref(reply);
+            }
+            return DBUS_HANDLER_RESULT_HANDLED;
         }
 
         need_update = FALSE;
         reply = ctx->message_new_method_return(msg);
+        if (!reply) {
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
         ctx->message_append_args(reply, DBUS_TYPE_BOOLEAN, &need_update, DBUS_TYPE_INVALID);
         ctx->connection_send(conn, reply, NULL);
         ctx->message_unref(reply);
+        /* The callback may destroy the last tray and its D-Bus context. */
+        if (id == 0 && item->cb) {
+            item->cb(menu, item->cbdata);
+        }
         return DBUS_HANDLER_RESULT_HANDLED;
     } else if (ctx->message_is_method_call(msg, DBUS_MENU_INTERFACE, "AboutToShowGroup")) {
         DBusMessage *reply;
-        DBusMessageIter iter, arr_iter;
+        DBusMessageIter iter, arr_iter, id_errors_iter;
+        DBusMessageIter args, ids_iter;
+        bool valid_ids = false;
+        bool open_root = false;
+
+        ctx->message_iter_init(msg, &args);
+        if (ctx->message_iter_get_arg_type(&args) == DBUS_TYPE_ARRAY) {
+            valid_ids = true;
+            ctx->message_iter_recurse(&args, &ids_iter);
+            while (ctx->message_iter_get_arg_type(&ids_iter) != DBUS_TYPE_INVALID) {
+                dbus_int32_t id;
+                if (ctx->message_iter_get_arg_type(&ids_iter) != DBUS_TYPE_INT32) {
+                    valid_ids = false;
+                    break;
+                }
+                ctx->message_iter_get_basic(&ids_iter, &id);
+                if (id == 0) {
+                    open_root = true;
+                }
+                if (!ctx->message_iter_next(&ids_iter)) {
+                    break;
+                }
+            }
+            if (ctx->message_iter_next(&args)) {
+                valid_ids = false;
+            }
+        }
+        open_root = open_root && valid_ids;
 
         reply = ctx->message_new_method_return(msg);
+        if (!reply) {
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
         ctx->message_iter_init_append(reply, &iter);
         ctx->message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "i", &arr_iter);
         ctx->message_iter_close_container(&iter, &arr_iter);
-        ctx->message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "i", &arr_iter);
-        ctx->message_iter_close_container(&iter, &arr_iter);
+        ctx->message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "i", &id_errors_iter);
+        if (valid_ids) {
+            ctx->message_iter_init(msg, &args);
+            ctx->message_iter_recurse(&args, &ids_iter);
+            while (ctx->message_iter_get_arg_type(&ids_iter) == DBUS_TYPE_INT32) {
+                dbus_int32_t id;
+                ctx->message_iter_get_basic(&ids_iter, &id);
+                if (id != 0 && !MenuGetItemById(menu, id)) {
+                    ctx->message_iter_append_basic(&id_errors_iter, DBUS_TYPE_INT32, &id);
+                }
+                if (!ctx->message_iter_next(&ids_iter)) {
+                    break;
+                }
+            }
+        }
+        ctx->message_iter_close_container(&iter, &id_errors_iter);
         ctx->connection_send(conn, reply, NULL);
         ctx->message_unref(reply);
+        /* Match AboutToShow: the callback may destroy the tray and D-Bus context. */
+        if (open_root && item->cb) {
+            item->cb(menu, item->cbdata);
+        }
         return DBUS_HANDLER_RESULT_HANDLED;
     } else if (ctx->message_is_method_call(msg, DBUS_MENU_INTERFACE, "GetGroupProperties")) {
         return MenuHandleGetGroupProperties(ctx, menu, conn, msg);
@@ -1792,6 +2054,9 @@ static DBusHandlerResult MenuMessageHandler(DBusConnection *conn, DBusMessage *m
 
         if (!SDL_strcmp(interface_name, DBUS_MENU_INTERFACE)) {
             reply = ctx->message_new_method_return(msg);
+            if (!reply) {
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
             ctx->message_iter_init_append(reply, &iter);
             if (!SDL_strcmp(property_name, "Version")) {
                 version = 3;
@@ -1843,6 +2108,9 @@ static DBusHandlerResult MenuMessageHandler(DBusConnection *conn, DBusMessage *m
             const char *str_val;
 
             reply = ctx->message_new_method_return(msg);
+            if (!reply) {
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
             ctx->message_iter_init_append(reply, &iter);
             ctx->message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &dict_iter);
 
@@ -1891,6 +2159,9 @@ static DBusHandlerResult MenuMessageHandler(DBusConnection *conn, DBusMessage *m
         DBusMessage *reply;
 
         reply = ctx->message_new_method_return(msg);
+        if (!reply) {
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
         ctx->message_append_args(reply, DBUS_TYPE_STRING, &menu_introspect, DBUS_TYPE_INVALID);
         ctx->connection_send(conn, reply, NULL);
         ctx->message_unref(reply);

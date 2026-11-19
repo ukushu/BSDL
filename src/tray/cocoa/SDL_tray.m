@@ -24,8 +24,10 @@
 #ifdef SDL_PLATFORM_MACOS
 
 #include <Cocoa/Cocoa.h>
+#include <math.h>
 
 #include "../SDL_tray_utils.h"
+#include "../../video/cocoa/SDL_cocoavideo.h"
 #include "../../video/SDL_surface_c.h"
 
 /* Forward declaration */
@@ -36,6 +38,7 @@ struct SDL_Tray;
 @property (nonatomic, assign) struct SDL_Tray *tray;
 @property (nonatomic, strong) id middleClickMonitor;
 - (void)handleClick:(id)sender;
+- (void)handleMenuItemClick:(id)sender;
 - (void)startMonitoringMiddleClicks;
 - (void)stopMonitoringMiddleClicks;
 @end
@@ -69,6 +72,8 @@ struct SDL_Tray {
     SDLTrayClickHandler *clickHandler;
 
     void *userdata;
+    bool icon_is_template;
+    NSSize icon_size;
     SDL_TrayClickCallback left_click_callback;
     SDL_TrayClickCallback right_click_callback;
     SDL_TrayClickCallback middle_click_callback;
@@ -82,34 +87,49 @@ struct SDL_Tray {
         return;
     }
 
+    SDL_Tray *tray = self.tray;
+
     NSEvent *event = [NSApp currentEvent];
     NSUInteger buttonNumber = [event buttonNumber];
 
+    float x, y;
+    SDL_GetGlobalMouseState(&x, &y);
+    SDL_Point position = { (int)x, (int)y };
     bool show_menu = false;
 
     if (buttonNumber == 0) {
         /* Left click */
-        if (self.tray->left_click_callback) {
-            show_menu = self.tray->left_click_callback(self.tray->userdata, self.tray);
+        if (tray->left_click_callback) {
+            show_menu = SDL_InvokeTrayClick(tray, tray->left_click_callback, tray->userdata, &position, NULL);
         } else {
             show_menu = true;
         }
     } else if (buttonNumber == 1) {
         /* Right click */
-        if (self.tray->right_click_callback) {
-            show_menu = self.tray->right_click_callback(self.tray->userdata, self.tray);
+        if (tray->right_click_callback) {
+            show_menu = SDL_InvokeTrayClick(tray, tray->right_click_callback, tray->userdata, &position, NULL);
         } else {
             show_menu = true;
         }
     } else if (buttonNumber == 2) {
         /* Middle click */
-        if (self.tray->middle_click_callback) {
-            self.tray->middle_click_callback(self.tray->userdata, self.tray);
+        if (tray->middle_click_callback) {
+            SDL_InvokeTrayClick(tray, tray->middle_click_callback, tray->userdata, &position, NULL);
         }
     }
 
-    if (show_menu && self.tray->menu) {
-        [self.tray->statusItem popUpStatusItemMenu:self.tray->menu->nsmenu];
+    if (show_menu && self.tray == tray && tray->menu) {
+        [tray->statusItem popUpStatusItemMenu:tray->menu->nsmenu];
+    }
+}
+
+- (void)handleMenuItemClick:(id)sender
+{
+    if (self.tray) {
+        SDL_TrayEntry *entry = (SDL_TrayEntry *)[[sender representedObject] pointerValue];
+        if (entry) {
+            SDL_ClickTrayEntry(entry);
+        }
     }
 }
 
@@ -134,7 +154,11 @@ struct SDL_Tray {
             NSPoint localPoint = [strongSelf.tray->statusItem.button convertPoint:clickLocation fromView:nil];
             if (NSPointInRect(localPoint, strongSelf.tray->statusItem.button.bounds)) {
                 if (strongSelf.tray->middle_click_callback) {
-                    strongSelf.tray->middle_click_callback(strongSelf.tray->userdata, strongSelf.tray);
+                    float x, y;
+                    SDL_GetGlobalMouseState(&x, &y);
+                    SDL_Point position = { (int)x, (int)y };
+                    SDL_InvokeTrayClick(strongSelf.tray, strongSelf.tray->middle_click_callback,
+                                        strongSelf.tray->userdata, &position, NULL);
                 }
             }
         }
@@ -177,6 +201,41 @@ void SDL_UpdateTrays(void)
 {
 }
 
+static NSImage *CreateTrayImage(SDL_Surface *source, NSSize size, bool is_template)
+{
+    SDL_Surface *icon = SDL_ConvertSurface(source, SDL_PIXELFORMAT_RGBA32);
+    if (!icon) {
+        return nil;
+    }
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:icon->w pixelsHigh:icon->h bitsPerSample:8 samplesPerPixel:4
+        hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:0 bitsPerPixel:32];
+    if (!bitmap) {
+        SDL_DestroySurface(icon);
+        SDL_SetError("Unable to allocate tray icon bitmap");
+        return nil;
+    }
+    for (int y = 0; y < icon->h; ++y) {
+        SDL_memcpy(bitmap.bitmapData + y * bitmap.bytesPerRow,
+                   (const Uint8 *)icon->pixels + y * icon->pitch, (size_t)icon->w * 4);
+    }
+    if (size.width == 0) {
+        size = NSMakeSize(22.0, 22.0);
+    }
+    bitmap.size = size;
+    NSImage *image = [[NSImage alloc] initWithSize:size];
+    if (!image) {
+        SDL_DestroySurface(icon);
+        SDL_SetError("Unable to allocate tray icon image");
+        return nil;
+    }
+    [image addRepresentation:bitmap];
+    image.template = is_template;
+    SDL_DestroySurface(icon);
+    return image;
+}
+
 SDL_Tray *SDL_CreateTrayWithProperties(SDL_PropertiesID props)
 {
     if (!SDL_IsMainThread()) {
@@ -186,62 +245,40 @@ SDL_Tray *SDL_CreateTrayWithProperties(SDL_PropertiesID props)
 
     SDL_Surface *icon = (SDL_Surface *)SDL_GetPointerProperty(props, SDL_PROP_TRAY_CREATE_ICON_POINTER, NULL);
     const char *tooltip = SDL_GetStringProperty(props, SDL_PROP_TRAY_CREATE_TOOLTIP_STRING, NULL);
-
-    if (icon) {
-        icon = SDL_ConvertSurface(icon, SDL_PIXELFORMAT_RGBA32);
-        if (!icon) {
-            return NULL;
-        }
-    }
-
-    SDL_Tray *tray = (SDL_Tray *)SDL_calloc(1, sizeof(*tray));
-    if (!tray) {
-        SDL_DestroySurface(icon);
+    NSString *tooltip_string = tooltip ? [NSString stringWithUTF8String:tooltip] : nil;
+    if (tooltip && !tooltip_string) {
+        SDL_InvalidParamError("tooltip");
         return NULL;
     }
 
+    Sint64 width = SDL_GetNumberProperty(props, SDL_PROP_TRAY_CREATE_ICON_WIDTH_NUMBER, 0);
+    Sint64 height = SDL_GetNumberProperty(props, SDL_PROP_TRAY_CREATE_ICON_HEIGHT_NUMBER, 0);
+    if (width < 0 || height < 0 || (width == 0) != (height == 0) || width > INT_MAX || height > INT_MAX) {
+        SDL_SetError("Tray icon width and height must both be zero or positive integers up to INT_MAX");
+        return NULL;
+    }
+    SDL_Tray *tray = (SDL_Tray *)SDL_calloc(1, sizeof(*tray));
+    if (!tray) {
+        return NULL;
+    }
+    tray->icon_size = NSMakeSize((CGFloat)width, (CGFloat)height);
     tray->userdata = SDL_GetPointerProperty(props, SDL_PROP_TRAY_CREATE_USERDATA_POINTER, NULL);
+    tray->icon_is_template = SDL_GetBooleanProperty(props, SDL_PROP_TRAY_CREATE_ICON_IS_TEMPLATE_BOOLEAN, false);
     tray->left_click_callback = (SDL_TrayClickCallback)SDL_GetPointerProperty(props, SDL_PROP_TRAY_CREATE_LEFTCLICK_CALLBACK_POINTER, NULL);
     tray->right_click_callback = (SDL_TrayClickCallback)SDL_GetPointerProperty(props, SDL_PROP_TRAY_CREATE_RIGHTCLICK_CALLBACK_POINTER, NULL);
     tray->middle_click_callback = (SDL_TrayClickCallback)SDL_GetPointerProperty(props, SDL_PROP_TRAY_CREATE_MIDDLECLICK_CALLBACK_POINTER, NULL);
 
+    NSImage *image = icon ? CreateTrayImage(icon, tray->icon_size, tray->icon_is_template) : nil;
+    if (icon && !image) {
+        SDL_free(tray);
+        return NULL;
+    }
     tray->statusItem = nil;
     tray->statusBar = [NSStatusBar systemStatusBar];
     tray->statusItem = [tray->statusBar statusItemWithLength:NSVariableStatusItemLength];
-    [[NSApplication sharedApplication] activateIgnoringOtherApps:TRUE];
+    tray->statusItem.button.toolTip = tooltip_string;
 
-    if (tooltip) {
-        tray->statusItem.button.toolTip = [NSString stringWithUTF8String:tooltip];
-    } else {
-        tray->statusItem.button.toolTip = nil;
-    }
-
-    if (icon) {
-        NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:(unsigned char **)&icon->pixels
-                                                                           pixelsWide:icon->w
-                                                                           pixelsHigh:icon->h
-                                                                        bitsPerSample:8
-                                                                      samplesPerPixel:4
-                                                                             hasAlpha:YES
-                                                                             isPlanar:NO
-                                                                       colorSpaceName:NSCalibratedRGBColorSpace
-                                                                          bytesPerRow:icon->pitch
-                                                                         bitsPerPixel:32];
-        NSImage *iconimg = [[NSImage alloc] initWithSize:NSMakeSize(icon->w, icon->h)];
-        [iconimg addRepresentation:bitmap];
-
-        /* A typical icon size is 22x22 on macOS. Failing to resize the icon
-           may give oversized status bar buttons. */
-        NSImage *iconimg22 = [[NSImage alloc] initWithSize:NSMakeSize(22, 22)];
-        [iconimg22 lockFocus];
-        [iconimg setSize:NSMakeSize(22, 22)];
-        [iconimg drawInRect:NSMakeRect(0, 0, 22, 22)];
-        [iconimg22 unlockFocus];
-
-        tray->statusItem.button.image = iconimg22;
-
-        SDL_DestroySurface(icon);
-    }
+    tray->statusItem.button.image = image;
 
     /* Create click handler and set up button to receive clicks */
     tray->clickHandler = [[SDLTrayClickHandler alloc] init];
@@ -277,47 +314,46 @@ SDL_Tray *SDL_CreateTray(SDL_Surface *icon, const char *tooltip)
     return tray;
 }
 
+bool SDL_GetTrayRect(SDL_Tray *tray, SDL_Rect *rect)
+{
+    if (!SDL_IsMainThread()) {
+        return SDL_SetError("This function should only be called on the main thread");
+    }
+    if (!SDL_ObjectValid(tray, SDL_OBJECT_TYPE_TRAY)) {
+        return SDL_InvalidParamError("tray");
+    }
+    if (!rect) {
+        return SDL_InvalidParamError("rect");
+    }
+
+    NSStatusBarButton *button = tray->statusItem.button;
+    NSWindow *window = button.window;
+    SDL_VideoDevice *device = SDL_GetVideoDevice();
+    if (!button || !window || !device) {
+        return false;
+    }
+
+    SDL_CocoaVideoData *videodata = (__bridge SDL_CocoaVideoData *)device->internal;
+    NSRect screen_rect = [window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
+    const int x = (int)floor(NSMinX(screen_rect));
+    const int y = (int)floor(videodata.mainDisplayHeight - NSMaxY(screen_rect));
+    rect->x = x;
+    rect->y = y;
+    rect->w = (int)ceil(NSMaxX(screen_rect)) - x;
+    rect->h = (int)ceil(videodata.mainDisplayHeight - NSMinY(screen_rect)) - y;
+    return true;
+}
+
 void SDL_SetTrayIcon(SDL_Tray *tray, SDL_Surface *icon)
 {
     if (!SDL_ObjectValid(tray, SDL_OBJECT_TYPE_TRAY)) {
         return;
     }
 
-    if (!icon) {
-        tray->statusItem.button.image = nil;
-        return;
+    NSImage *image = icon ? CreateTrayImage(icon, tray->icon_size, tray->icon_is_template) : nil;
+    if (!icon || image) {
+        tray->statusItem.button.image = image;
     }
-
-    icon = SDL_ConvertSurface(icon, SDL_PIXELFORMAT_RGBA32);
-    if (!icon) {
-        tray->statusItem.button.image = nil;
-        return;
-    }
-
-    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:(unsigned char **)&icon->pixels
-                                                                       pixelsWide:icon->w
-                                                                       pixelsHigh:icon->h
-                                                                    bitsPerSample:8
-                                                                  samplesPerPixel:4
-                                                                         hasAlpha:YES
-                                                                         isPlanar:NO
-                                                                   colorSpaceName:NSCalibratedRGBColorSpace
-                                                                      bytesPerRow:icon->pitch
-                                                                     bitsPerPixel:32];
-    NSImage *iconimg = [[NSImage alloc] initWithSize:NSMakeSize(icon->w, icon->h)];
-    [iconimg addRepresentation:bitmap];
-
-    /* A typical icon size is 22x22 on macOS. Failing to resize the icon
-       may give oversized status bar buttons. */
-    NSImage *iconimg22 = [[NSImage alloc] initWithSize:NSMakeSize(22, 22)];
-    [iconimg22 lockFocus];
-    [iconimg setSize:NSMakeSize(22, 22)];
-    [iconimg drawInRect:NSMakeRect(0, 0, 22, 22)];
-    [iconimg22 unlockFocus];
-
-    tray->statusItem.button.image = iconimg22;
-
-    SDL_DestroySurface(icon);
 }
 
 void SDL_SetTrayTooltip(SDL_Tray *tray, const char *tooltip)
@@ -326,17 +362,22 @@ void SDL_SetTrayTooltip(SDL_Tray *tray, const char *tooltip)
         return;
     }
 
-    if (tooltip) {
-        tray->statusItem.button.toolTip = [NSString stringWithUTF8String:tooltip];
-    } else {
-        tray->statusItem.button.toolTip = nil;
+    NSString *tooltip_string = tooltip ? [NSString stringWithUTF8String:tooltip] : nil;
+    if (tooltip && !tooltip_string) {
+        SDL_InvalidParamError("tooltip");
+        return;
     }
+    tray->statusItem.button.toolTip = tooltip_string;
 }
 
 SDL_TrayMenu *SDL_CreateTrayMenu(SDL_Tray *tray)
 {
     CHECK_PARAM(!SDL_ObjectValid(tray, SDL_OBJECT_TYPE_TRAY)) {
         SDL_InvalidParamError("tray");
+        return NULL;
+    }
+    if (tray->menu) {
+        SDL_SetError("Tray menu already exists");
         return NULL;
     }
 
@@ -346,6 +387,11 @@ SDL_TrayMenu *SDL_CreateTrayMenu(SDL_Tray *tray)
     }
 
     NSMenu *nsmenu = [[NSMenu alloc] init];
+    if (!nsmenu) {
+        SDL_SetError("Couldn't create tray menu");
+        SDL_free(menu);
+        return NULL;
+    }
     [nsmenu setAutoenablesItems:FALSE];
 
     /* Don't set menu on statusItem - we handle menu display manually in the click handler */
@@ -368,6 +414,17 @@ SDL_TrayMenu *SDL_GetTrayMenu(SDL_Tray *tray)
     }
 
     return tray->menu;
+}
+
+static SDL_Tray *GetTrayForMenu(SDL_TrayMenu *menu)
+{
+    while (menu) {
+        if (menu->parent_tray) {
+            return menu->parent_tray;
+        }
+        menu = menu->parent_entry ? menu->parent_entry->parent : NULL;
+    }
+    return NULL;
 }
 
 SDL_TrayMenu *SDL_CreateTraySubmenu(SDL_TrayEntry *entry)
@@ -454,6 +511,7 @@ void SDL_RemoveTrayEntry(SDL_TrayEntry *entry)
     }
 
     menu->nEntries--;
+    menu->entries[menu->nEntries] = NULL;
     SDL_TrayEntry **new_entries = (SDL_TrayEntry **)SDL_realloc(menu->entries, (menu->nEntries + 1) * sizeof(*new_entries));
 
     /* Not sure why shrinking would fail, but even if it does, we can live with a "too big" array */
@@ -478,6 +536,15 @@ SDL_TrayEntry *SDL_InsertTrayEntryAt(SDL_TrayMenu *menu, int pos, const char *la
         SDL_InvalidParamError("pos");
         return NULL;
     }
+    if (!SDL_ValidateTrayEntryFlags(flags, label == NULL)) {
+        return NULL;
+    }
+
+    NSString *title = label ? [NSString stringWithUTF8String:label] : nil;
+    if (label && !title) {
+        SDL_InvalidParamError("label");
+        return NULL;
+    }
 
     if (pos == -1) {
         pos = menu->nEntries;
@@ -486,6 +553,26 @@ SDL_TrayEntry *SDL_InsertTrayEntryAt(SDL_TrayMenu *menu, int pos, const char *la
     SDL_TrayEntry *entry = (SDL_TrayEntry *)SDL_calloc(1, sizeof(*entry));
     if (!entry) {
         return NULL;
+    }
+
+    NSMenuItem *nsitem;
+    if (label == NULL) {
+        nsitem = [NSMenuItem separatorItem];
+    } else {
+        SDL_Tray *tray = GetTrayForMenu(menu);
+        SEL action = (flags & SDL_TRAYENTRY_SUBMENU) ? NULL : @selector(handleMenuItemClick:);
+        nsitem = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+        if (!nsitem) {
+            SDL_free(entry);
+            SDL_OutOfMemory();
+            return NULL;
+        }
+        if (action) {
+            [nsitem setTarget:tray->clickHandler];
+        }
+        [nsitem setEnabled:((flags & SDL_TRAYENTRY_DISABLED) ? FALSE : TRUE)];
+        [nsitem setState:((flags & SDL_TRAYENTRY_CHECKED) ? NSControlStateValueOn : NSControlStateValueOff)];
+        [nsitem setRepresentedObject:[NSValue valueWithPointer:entry]];
     }
 
     SDL_TrayEntry **new_entries = (SDL_TrayEntry **)SDL_realloc(menu->entries, (menu->nEntries + 2) * sizeof(*new_entries));
@@ -504,16 +591,6 @@ SDL_TrayEntry *SDL_InsertTrayEntryAt(SDL_TrayMenu *menu, int pos, const char *la
     new_entries[pos] = entry;
     new_entries[menu->nEntries] = NULL;
 
-    NSMenuItem *nsitem;
-    if (label == NULL) {
-        nsitem = [NSMenuItem separatorItem];
-    } else {
-        nsitem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:label] action:@selector(menu) keyEquivalent:@""];
-        [nsitem setEnabled:((flags & SDL_TRAYENTRY_DISABLED) ? FALSE : TRUE)];
-        [nsitem setState:((flags & SDL_TRAYENTRY_CHECKED) ? NSControlStateValueOn : NSControlStateValueOff)];
-        [nsitem setRepresentedObject:[NSValue valueWithPointer:entry]];
-    }
-
     [menu->nsmenu insertItem:nsitem atIndex:pos];
 
     entry->nsitem = nsitem;
@@ -528,11 +605,21 @@ SDL_TrayEntry *SDL_InsertTrayEntryAt(SDL_TrayMenu *menu, int pos, const char *la
 
 void SDL_SetTrayEntryLabel(SDL_TrayEntry *entry, const char *label)
 {
-    if (!entry) {
+    if (!entry || [entry->nsitem isSeparatorItem] != (label == NULL) || !label) {
         return;
     }
 
-    [entry->nsitem setTitle:[NSString stringWithUTF8String:label]];
+    NSString *title = [NSString stringWithUTF8String:label];
+    if (!title) {
+        SDL_InvalidParamError("label");
+        return;
+    }
+
+    [entry->nsitem setTitle:title];
+}
+
+void SDL_SetTrayEntryShortcut(SDL_TrayEntry *entry, SDL_Scancode scancode, SDL_Keymod mod)
+{
 }
 
 const char *SDL_GetTrayEntryLabel(SDL_TrayEntry *entry)
@@ -542,12 +629,12 @@ const char *SDL_GetTrayEntryLabel(SDL_TrayEntry *entry)
         return NULL;
     }
 
-    return [[entry->nsitem title] UTF8String];
+    return [entry->nsitem isSeparatorItem] ? NULL : [[entry->nsitem title] UTF8String];
 }
 
 void SDL_SetTrayEntryChecked(SDL_TrayEntry *entry, bool checked)
 {
-    if (!entry) {
+    if (!entry || !(entry->flags & SDL_TRAYENTRY_CHECKBOX)) {
         return;
     }
 
@@ -556,7 +643,7 @@ void SDL_SetTrayEntryChecked(SDL_TrayEntry *entry, bool checked)
 
 bool SDL_GetTrayEntryChecked(SDL_TrayEntry *entry)
 {
-    if (!entry) {
+    if (!entry || !(entry->flags & SDL_TRAYENTRY_CHECKBOX)) {
         return false;
     }
 
@@ -565,7 +652,7 @@ bool SDL_GetTrayEntryChecked(SDL_TrayEntry *entry)
 
 void SDL_SetTrayEntryEnabled(SDL_TrayEntry *entry, bool enabled)
 {
-    if (!entry || !(entry->flags & SDL_TRAYENTRY_CHECKBOX)) {
+    if (!entry) {
         return;
     }
 
@@ -574,7 +661,7 @@ void SDL_SetTrayEntryEnabled(SDL_TrayEntry *entry, bool enabled)
 
 bool SDL_GetTrayEntryEnabled(SDL_TrayEntry *entry)
 {
-    if (!entry || !(entry->flags & SDL_TRAYENTRY_CHECKBOX)) {
+    if (!entry) {
         return false;
     }
 
@@ -593,7 +680,7 @@ void SDL_SetTrayEntryCallback(SDL_TrayEntry *entry, SDL_TrayCallback callback, v
 
 void SDL_ClickTrayEntry(SDL_TrayEntry *entry)
 {
-	if (!entry) {
+	if (!entry || !SDL_GetTrayEntryEnabled(entry)) {
 		return;
 	}
 

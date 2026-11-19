@@ -1483,6 +1483,47 @@ bool WIN_SetWindowMouseRect(SDL_VideoDevice *_this, SDL_Window *window)
     return true;
 }
 
+bool WIN_SetWindowMousePassthrough(SDL_VideoDevice *_this, SDL_Window *window, bool enabled)
+{
+    SDL_WindowData *data = window->internal;
+    SetLastError(ERROR_SUCCESS);
+    const LONG_PTR current_style = GetWindowLongPtr(data->hwnd, GWL_EXSTYLE);
+    if (!current_style && GetLastError() != ERROR_SUCCESS) {
+        return WIN_SetError("GetWindowLongPtr(GWL_EXSTYLE)");
+    }
+    if (!enabled && !data->saved_mouse_passthrough_style) {
+        return true;
+    }
+
+    const LONG_PTR target_style = enabled ? current_style | WS_EX_LAYERED | WS_EX_TRANSPARENT : data->mouse_passthrough_style;
+    SetLastError(ERROR_SUCCESS);
+    if (!SetWindowLongPtr(data->hwnd, GWL_EXSTYLE, target_style) && GetLastError() != ERROR_SUCCESS) {
+        return WIN_SetError("SetWindowLongPtr(GWL_EXSTYLE)");
+    }
+    if (enabled && !(current_style & WS_EX_LAYERED) && !SetLayeredWindowAttributes(data->hwnd, 0, 255, LWA_ALPHA)) {
+        const DWORD error = GetLastError();
+        SetWindowLongPtr(data->hwnd, GWL_EXSTYLE, current_style);
+        SetLastError(error);
+        return WIN_SetError("SetLayeredWindowAttributes()");
+    }
+    if (!SetWindowPos(data->hwnd, NULL, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)) {
+        const DWORD error = GetLastError();
+        SetWindowLongPtr(data->hwnd, GWL_EXSTYLE, current_style);
+        SetLastError(error);
+        return WIN_SetError("SetWindowPos()");
+    }
+    if (enabled) {
+        if (!data->saved_mouse_passthrough_style) {
+            data->mouse_passthrough_style = current_style;
+            data->saved_mouse_passthrough_style = true;
+        }
+    } else {
+        data->saved_mouse_passthrough_style = false;
+    }
+    return true;
+}
+
 bool WIN_SetWindowMouseGrab(SDL_VideoDevice *_this, SDL_Window *window, bool grabbed)
 {
     WIN_UpdateClipCursor(window);

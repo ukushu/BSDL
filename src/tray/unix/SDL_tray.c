@@ -26,6 +26,20 @@
 
 static SDL_TrayDriver *driver = NULL;
 
+bool SDL_GetTrayRect(SDL_Tray *tray, SDL_Rect *rect)
+{
+    if (!SDL_IsMainThread()) {
+        return SDL_SetError("This function should be called on the main thread");
+    }
+    if (!SDL_ObjectValid(tray, SDL_OBJECT_TYPE_TRAY)) {
+        return SDL_InvalidParamError("tray");
+    }
+    if (!rect) {
+        return SDL_InvalidParamError("rect");
+    }
+    return false;
+}
+
 void SDL_UpdateTrays(void)
 {
     SDL_Tray **trays;
@@ -134,6 +148,10 @@ SDL_TrayMenu *SDL_CreateTrayMenu(SDL_Tray *tray)
         SDL_InvalidParamError("tray");
         return NULL;
     }
+    if (tray->menu) {
+        SDL_SetError("Tray menu already exists");
+        return NULL;
+    }
 
     return tray->driver->CreateTrayMenu(tray);
 }
@@ -175,11 +193,6 @@ const SDL_TrayEntry **SDL_GetTrayEntries(SDL_TrayMenu *menu, int *count)
         return NULL;
     }
 
-    CHECK_PARAM (!count) {
-        SDL_InvalidParamError("count");
-        return NULL;
-    }
-
     return (const SDL_TrayEntry **)menu->parent_tray->driver->GetTrayEntries(menu, count);
 }
 
@@ -211,6 +224,16 @@ void SDL_SetTrayEntryLabel(SDL_TrayEntry *entry, const char *label)
     }
 
     entry->parent->parent_tray->driver->SetTrayEntryLabel(entry, label);
+}
+
+void SDL_SetTrayEntryShortcut(SDL_TrayEntry *entry, SDL_Scancode scancode, SDL_Keymod mod)
+{
+    CHECK_PARAM (!entry) {
+        SDL_InvalidParamError("entry");
+        return;
+    }
+
+    entry->parent->parent_tray->driver->SetTrayEntryShortcut(entry, scancode, mod);
 }
 
 const char *SDL_GetTrayEntryLabel(SDL_TrayEntry *entry)
@@ -270,11 +293,6 @@ void SDL_SetTrayEntryCallback(SDL_TrayEntry *entry, SDL_TrayCallback callback, v
         return;
     }
 
-    CHECK_PARAM (!callback) {
-        SDL_InvalidParamError("callback");
-        return;
-    }
-
     entry->parent->parent_tray->driver->SetTrayEntryCallback(entry, callback, userdata);
 }
 
@@ -285,7 +303,7 @@ void SDL_ClickTrayEntry(SDL_TrayEntry *entry)
         return;
     }
 
-    entry->parent->parent_tray->driver->GetTrayEntryEnabled(entry);
+    entry->parent->parent_tray->driver->ClickTrayEntry(entry);
 }
 
 SDL_TrayMenu *SDL_GetTrayEntryParent(SDL_TrayEntry *entry)

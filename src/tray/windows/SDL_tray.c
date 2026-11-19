@@ -35,6 +35,9 @@
 #endif
 
 #define WM_TRAYICON (WM_USER + 1)
+#define ID_TRAY_RETRY_TIMER 1
+#define MAX_TRAY_MENU_COMMAND_ID 0xFFFEu
+#define TRAY_MENU_COMMAND_ID_BITMAP_SIZE ((MAX_TRAY_MENU_COMMAND_ID + 8u) / 8u)
 
 struct SDL_TrayMenu {
     HMENU hMenu;
@@ -50,7 +53,8 @@ struct SDL_TrayEntry {
     SDL_TrayMenu *parent;
     UINT_PTR id;
 
-    char label_cache[4096];
+    char *label_cache;
+    bool separator;
     SDL_TrayEntryFlags flags;
     SDL_TrayCallback callback;
     void *userdata;
@@ -67,6 +71,7 @@ struct SDL_Tray {
     SDL_TrayClickCallback left_click_callback;
     SDL_TrayClickCallback right_click_callback;
     SDL_TrayClickCallback middle_click_callback;
+    bool version4;
 };
 
 static UINT_PTR get_next_id(void)
@@ -105,6 +110,97 @@ static SDL_TrayEntry *find_entry_with_id(SDL_Tray *tray, UINT_PTR id)
     return find_entry_in_menu(tray->menu, id);
 }
 
+static SDL_Tray *get_tray_for_menu(SDL_TrayMenu *menu)
+{
+    while (menu) {
+        if (menu->parent_tray) {
+            return menu->parent_tray;
+        }
+        menu = menu->parent_entry ? menu->parent_entry->parent : NULL;
+    }
+    return NULL;
+}
+
+static void mark_menu_entry_ids(SDL_TrayMenu *menu, Uint8 *used_ids)
+{
+    for (int i = 0; i < menu->nEntries; ++i) {
+        SDL_TrayEntry *entry = menu->entries[i];
+        if (entry->id <= MAX_TRAY_MENU_COMMAND_ID) {
+            used_ids[entry->id >> 3] |= (Uint8)(1u << (entry->id & 7));
+        }
+        if (entry->submenu) {
+            mark_menu_entry_ids(entry->submenu, used_ids);
+        }
+    }
+}
+
+static UINT_PTR get_next_menu_item_id(SDL_Tray *tray)
+{
+    static UINT_PTR next_id = 0;
+    Uint8 used_ids[TRAY_MENU_COMMAND_ID_BITMAP_SIZE];
+
+    if (!tray) {
+        return 0;
+    }
+
+    SDL_zero(used_ids);
+    if (tray->menu) {
+        mark_menu_entry_ids(tray->menu, used_ids);
+    }
+
+    for (int i = 0; i < MAX_TRAY_MENU_COMMAND_ID; ++i) {
+        if (++next_id > MAX_TRAY_MENU_COMMAND_ID) {
+            next_id = 1;
+        }
+        if (!(used_ids[next_id >> 3] & (1u << (next_id & 7)))) {
+            return next_id;
+        }
+    }
+
+    SDL_SetError("No tray menu command IDs are available");
+    return 0;
+}
+
+static int get_tray_entry_position(SDL_TrayEntry *entry)
+{
+    SDL_TrayMenu *menu = entry->parent;
+    for (int i = 0; i < menu->nEntries; ++i) {
+        if (menu->entries[i] == entry) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool WIN_AddTrayIcon(SDL_Tray *tray)
+{
+    if (!Shell_NotifyIconW(NIM_ADD, &tray->nid)) {
+        tray->version4 = false;
+        return false;
+    }
+
+    tray->version4 = Shell_NotifyIconW(NIM_SETVERSION, &tray->nid) != FALSE;
+    return true;
+}
+
+static void WIN_CopyTrayTooltip(wchar_t *dst, size_t dst_size, const wchar_t *src)
+{
+    if (!dst_size) {
+        return;
+    }
+
+    size_t src_len = SDL_wcslen(src);
+    size_t copy_len = SDL_min(src_len, dst_size - 1);
+    if (copy_len < src_len && copy_len > 0 &&
+        src[copy_len - 1] >= 0xD800 && src[copy_len - 1] <= 0xDBFF &&
+        src[copy_len] >= 0xDC00 && src[copy_len] <= 0xDFFF) {
+        --copy_len;
+    }
+
+    SDL_memcpy(dst, src, copy_len * sizeof(*dst));
+    dst[copy_len] = L'\0';
+}
+
 LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     SDL_Tray *tray = (SDL_Tray *) GetWindowLongPtr(hwnd, GWLP_USERDATA);
     SDL_TrayEntry *entry = NULL;
@@ -117,28 +213,51 @@ LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     if (s_taskbarRestart == 0) {
         s_taskbarRestart = RegisterWindowMessage(TEXT("TaskbarCreated"));
     }
-    if (uMsg == s_taskbarRestart) {
-        Shell_NotifyIconW(NIM_ADD, &tray->nid);
-        Shell_NotifyIconW(NIM_SETVERSION, &tray->nid);
+    if (s_taskbarRestart && uMsg == s_taskbarRestart) {
+        KillTimer(hwnd, ID_TRAY_RETRY_TIMER);
+        if (!WIN_AddTrayIcon(tray)) {
+            if (!SetTimer(hwnd, ID_TRAY_RETRY_TIMER, 1000, NULL)) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "Couldn't schedule tray icon retry after Explorer restart");
+            }
+        }
     }
 
     switch (uMsg) {
         case WM_TRAYICON:
             {
+                SDL_Point position;
+                bool has_click_position = tray->version4;
+                if (tray->version4) {
+                    position.x = GET_X_LPARAM(wParam);
+                    position.y = GET_Y_LPARAM(wParam);
+                } else {
+                    POINT cursor;
+                    if (GetCursorPos(&cursor)) {
+                        position.x = cursor.x;
+                        position.y = cursor.y;
+                        has_click_position = true;
+                    } else {
+                        position.x = position.y = -1;
+                    }
+                }
+                const SDL_Point *click_position = has_click_position ? &position : NULL;
                 bool show_menu = false;
 
                 switch (LOWORD(lParam)) {
                     case WM_LBUTTONUP:
+                    case NIN_SELECT:
+                    case NIN_KEYSELECT:
                         if (tray->left_click_callback) {
-                            show_menu = tray->left_click_callback(tray->userdata, tray);
+                            show_menu = SDL_InvokeTrayClick(tray, tray->left_click_callback, tray->userdata, click_position, NULL);
                         } else {
                             show_menu = true;
                         }
                         break;
 
                     case WM_CONTEXTMENU:
+                    case WM_RBUTTONUP:
                         if (tray->right_click_callback) {
-                            show_menu = tray->right_click_callback(tray->userdata, tray);
+                            show_menu = SDL_InvokeTrayClick(tray, tray->right_click_callback, tray->userdata, click_position, NULL);
                         } else {
                             show_menu = true;
                         }
@@ -146,15 +265,26 @@ LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                     case WM_MBUTTONUP:
                         if (tray->middle_click_callback) {
-                            tray->middle_click_callback(tray->userdata, tray);
+                            SDL_InvokeTrayClick(tray, tray->middle_click_callback, tray->userdata, click_position, NULL);
                         }
                         break;
                 }
 
-                if (show_menu && tray->menu) {
+                if (show_menu && IsWindow(hwnd) && (SDL_Tray *)GetWindowLongPtr(hwnd, GWLP_USERDATA) == tray && tray->menu) {
+                    POINT cursor;
                     SetForegroundWindow(hwnd);
-                    TrackPopupMenu(tray->menu->hMenu, TPM_BOTTOMALIGN | TPM_RIGHTALIGN, GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam), 0, hwnd, NULL);
+                    if (!click_position && GetCursorPos(&cursor)) {
+                        position.x = cursor.x;
+                        position.y = cursor.y;
+                    }
+                    TrackPopupMenu(tray->menu->hMenu, TPM_BOTTOMALIGN | TPM_RIGHTALIGN, position.x, position.y, 0, hwnd, NULL);
                 }
+            }
+            break;
+
+        case WM_TIMER:
+            if (wParam == ID_TRAY_RETRY_TIMER && WIN_AddTrayIcon(tray)) {
+                KillTimer(hwnd, ID_TRAY_RETRY_TIMER);
             }
             break;
 
@@ -182,16 +312,16 @@ LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     return 0;
 }
 
-static void DestroySDLMenu(SDL_TrayMenu *menu)
+static void FreeSDLMenuData(SDL_TrayMenu *menu)
 {
     for (int i = 0; i < menu->nEntries; i++) {
         if (menu->entries[i] && menu->entries[i]->submenu) {
-            DestroySDLMenu(menu->entries[i]->submenu);
+            FreeSDLMenuData(menu->entries[i]->submenu);
         }
+        SDL_free(menu->entries[i]->label_cache);
         SDL_free(menu->entries[i]);
     }
     SDL_free(menu->entries);
-    DestroyMenu(menu->hMenu);
     SDL_free(menu);
 }
 
@@ -207,6 +337,7 @@ static wchar_t *escape_label(const char *in)
 
     char *escaped = (char *)SDL_malloc(SDL_strlen(in) + len + 1);
     if (!escaped) {
+        SDL_OutOfMemory();
         return NULL;
     }
 
@@ -222,6 +353,9 @@ static wchar_t *escape_label(const char *in)
 
     wchar_t *out = WIN_UTF8ToStringW(escaped);
     SDL_free(escaped);
+    if (!out) {
+        SDL_OutOfMemory();
+    }
 
     return out;
 }
@@ -230,22 +364,22 @@ static HICON load_default_icon(void)
 {
     HINSTANCE hInstance = GetModuleHandle(NULL);
     if (!hInstance) {
-        return LoadIcon(NULL, IDI_APPLICATION);
+        return CopyIcon(LoadIcon(NULL, IDI_APPLICATION));
     }
 
     const char *hint = SDL_GetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON_SMALL);
     if (hint && *hint) {
         HICON icon = LoadIcon(hInstance, MAKEINTRESOURCE(SDL_atoi(hint)));
-        return icon ? icon : LoadIcon(NULL, IDI_APPLICATION);
+        return CopyIcon(icon ? icon : LoadIcon(NULL, IDI_APPLICATION));
     }
 
     hint = SDL_GetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON);
     if (hint && *hint) {
         HICON icon = LoadIcon(hInstance, MAKEINTRESOURCE(SDL_atoi(hint)));
-        return icon ? icon : LoadIcon(NULL, IDI_APPLICATION);
+        return CopyIcon(icon ? icon : LoadIcon(NULL, IDI_APPLICATION));
     }
 
-    return LoadIcon(NULL, IDI_APPLICATION);
+    return CopyIcon(LoadIcon(NULL, IDI_APPLICATION));
 }
 
 void SDL_UpdateTrays(void)
@@ -326,6 +460,11 @@ SDL_Tray *SDL_CreateTrayWithProperties(SDL_PropertiesID props)
     }
     tray->hwnd = CreateWindowEx(0, TEXT("SDL_TRAY"), NULL, WS_OVERLAPPEDWINDOW,
                                 CW_USEDEFAULT, 0, CW_USEDEFAULT, 0, NULL, NULL, NULL, NULL);
+    if (!tray->hwnd) {
+        SDL_free(tray);
+        SDL_SetError("Failed to create tray window");
+        return NULL;
+    }
 
     WIN_UpdateDarkModeForHWND(tray->hwnd);
 
@@ -338,17 +477,24 @@ SDL_Tray *SDL_CreateTrayWithProperties(SDL_PropertiesID props)
     tray->nid.uVersion = NOTIFYICON_VERSION_4;
     if (tooltip) {
         wchar_t *tooltipw = WIN_UTF8ToStringW(tooltip);
-        if(tooltipw) {
-            SDL_wcslcpy(tray->nid.szTip, tooltipw, sizeof(tray->nid.szTip) / sizeof(*tray->nid.szTip));
-            SDL_free(tooltipw);
+        if (!tooltipw) {
+            DestroyWindow(tray->hwnd);
+            SDL_free(tray);
+            SDL_OutOfMemory();
+            return NULL;
         }
+        WIN_CopyTrayTooltip(tray->nid.szTip, SDL_arraysize(tray->nid.szTip), tooltipw);
+        SDL_free(tooltipw);
     }
 
     if (icon) {
         tray->nid.hIcon = WIN_CreateIconFromSurface(icon);
 
         if (!tray->nid.hIcon) {
-            tray->nid.hIcon = load_default_icon();
+            DestroyWindow(tray->hwnd);
+            SDL_free(tray);
+            SDL_SetError("Failed to create tray icon");
+            return NULL;
         }
 
         tray->icon = tray->nid.hIcon;
@@ -357,10 +503,22 @@ SDL_Tray *SDL_CreateTrayWithProperties(SDL_PropertiesID props)
         tray->icon = tray->nid.hIcon;
     }
 
-    Shell_NotifyIconW(NIM_ADD, &tray->nid);
-    Shell_NotifyIconW(NIM_SETVERSION, &tray->nid);
+    if (!tray->nid.hIcon) {
+        DestroyWindow(tray->hwnd);
+        SDL_free(tray);
+        SDL_SetError("Failed to create tray icon");
+        return NULL;
+    }
 
     SetWindowLongPtr(tray->hwnd, GWLP_USERDATA, (LONG_PTR) tray);
+    if (!WIN_AddTrayIcon(tray)) {
+        SetWindowLongPtr(tray->hwnd, GWLP_USERDATA, 0);
+        DestroyIcon(tray->nid.hIcon);
+        DestroyWindow(tray->hwnd);
+        SDL_free(tray);
+        SDL_SetError("Failed to add tray icon");
+        return NULL;
+    }
 
     SDL_RegisterTray(tray);
 
@@ -385,30 +543,69 @@ SDL_Tray *SDL_CreateTray(SDL_Surface *icon, const char *tooltip)
     return tray;
 }
 
+bool SDL_GetTrayRect(SDL_Tray *tray, SDL_Rect *rect)
+{
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0601
+    NOTIFYICONIDENTIFIER identifier;
+    RECT native_rect;
+#endif
+
+    if (!SDL_IsMainThread()) {
+        return SDL_SetError("This function should be called on the main thread");
+    }
+    if (!SDL_ObjectValid(tray, SDL_OBJECT_TYPE_TRAY)) {
+        return SDL_InvalidParamError("tray");
+    }
+    if (!rect) {
+        return SDL_InvalidParamError("rect");
+    }
+
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0601
+    SDL_zero(identifier);
+    identifier.cbSize = sizeof(identifier);
+    identifier.hWnd = tray->hwnd;
+    identifier.uID = tray->nid.uID;
+    if (FAILED(Shell_NotifyIconGetRect(&identifier, &native_rect))) {
+        return false;
+    }
+
+    rect->x = native_rect.left;
+    rect->y = native_rect.top;
+    rect->w = native_rect.right - native_rect.left;
+    rect->h = native_rect.bottom - native_rect.top;
+    return true;
+#else
+    return false;
+#endif
+}
+
 void SDL_SetTrayIcon(SDL_Tray *tray, SDL_Surface *icon)
 {
+    HICON new_icon;
+
     if (!SDL_ObjectValid(tray, SDL_OBJECT_TYPE_TRAY)) {
         return;
     }
 
-    if (tray->icon) {
-        DestroyIcon(tray->icon);
+    new_icon = icon ? WIN_CreateIconFromSurface(icon) : load_default_icon();
+    if (!new_icon) {
+        SDL_SetError("Couldn't create tray icon");
+        return;
     }
 
-    if (icon) {
-        tray->nid.hIcon = WIN_CreateIconFromSurface(icon);
-
-        if (!tray->nid.hIcon) {
-            tray->nid.hIcon = load_default_icon();
-        }
-
-        tray->icon = tray->nid.hIcon;
-    } else {
-        tray->nid.hIcon = load_default_icon();
-        tray->icon = tray->nid.hIcon;
+    HICON old_icon = tray->icon;
+    tray->nid.hIcon = new_icon;
+    if (!Shell_NotifyIconW(NIM_MODIFY, &tray->nid)) {
+        tray->nid.hIcon = old_icon;
+        DestroyIcon(new_icon);
+        SDL_SetError("Couldn't update tray icon");
+        return;
     }
 
-    Shell_NotifyIconW(NIM_MODIFY, &tray->nid);
+    tray->icon = new_icon;
+    if (old_icon) {
+        DestroyIcon(old_icon);
+    }
 }
 
 void SDL_SetTrayTooltip(SDL_Tray *tray, const char *tooltip)
@@ -417,15 +614,26 @@ void SDL_SetTrayTooltip(SDL_Tray *tray, const char *tooltip)
         return;
     }
 
+    wchar_t tooltipw_buffer[SDL_arraysize(tray->nid.szTip)] = { 0 };
     if (tooltip) {
         wchar_t *tooltipw = WIN_UTF8ToStringW(tooltip);
-        SDL_wcslcpy(tray->nid.szTip, tooltipw, sizeof(tray->nid.szTip) / sizeof(*tray->nid.szTip));
+        if (!tooltipw) {
+            SDL_OutOfMemory();
+            return;
+        }
+        WIN_CopyTrayTooltip(tooltipw_buffer, SDL_arraysize(tooltipw_buffer), tooltipw);
         SDL_free(tooltipw);
     } else {
-        tray->nid.szTip[0] = '\0';
+        tooltipw_buffer[0] = L'\0';
     }
 
-    Shell_NotifyIconW(NIM_MODIFY, &tray->nid);
+    wchar_t old_tooltip[SDL_arraysize(tray->nid.szTip)];
+    SDL_memcpy(old_tooltip, tray->nid.szTip, sizeof(old_tooltip));
+    SDL_memcpy(tray->nid.szTip, tooltipw_buffer, sizeof(tooltipw_buffer));
+    if (!Shell_NotifyIconW(NIM_MODIFY, &tray->nid)) {
+        SDL_memcpy(tray->nid.szTip, old_tooltip, sizeof(old_tooltip));
+        SDL_SetError("Couldn't update tray tooltip");
+    }
 }
 
 SDL_TrayMenu *SDL_CreateTrayMenu(SDL_Tray *tray)
@@ -434,18 +642,28 @@ SDL_TrayMenu *SDL_CreateTrayMenu(SDL_Tray *tray)
         SDL_InvalidParamError("tray");
         return NULL;
     }
-
-    tray->menu = (SDL_TrayMenu *)SDL_calloc(1, sizeof(*tray->menu));
-
-    if (!tray->menu) {
+    if (tray->menu) {
+        SDL_SetError("Tray menu already exists");
         return NULL;
     }
 
-    tray->menu->hMenu = CreatePopupMenu();
-    tray->menu->parent_tray = tray;
-    tray->menu->parent_entry = NULL;
+    SDL_TrayMenu *menu = (SDL_TrayMenu *)SDL_calloc(1, sizeof(*menu));
 
-    return tray->menu;
+    if (!menu) {
+        return NULL;
+    }
+
+    menu->hMenu = CreatePopupMenu();
+    if (!menu->hMenu) {
+        SDL_SetError("Couldn't create tray menu");
+        SDL_free(menu);
+        return NULL;
+    }
+    menu->parent_tray = tray;
+    menu->parent_entry = NULL;
+    tray->menu = menu;
+
+    return menu;
 }
 
 SDL_TrayMenu *SDL_GetTrayMenu(SDL_Tray *tray)
@@ -503,34 +721,30 @@ void SDL_RemoveTrayEntry(SDL_TrayEntry *entry)
     }
 
     SDL_TrayMenu *menu = entry->parent;
+    int pos = get_tray_entry_position(entry);
 
-    bool found = false;
-    for (int i = 0; i < menu->nEntries - 1; i++) {
-        if (menu->entries[i] == entry) {
-            found = true;
-        }
+    if (pos < 0 || !DeleteMenu(menu->hMenu, (UINT) pos, MF_BYPOSITION)) {
+        SDL_SetError("Couldn't destroy tray entry");
+        return;
+    }
 
-        if (found) {
-            menu->entries[i] = menu->entries[i + 1];
-        }
+    for (int i = pos; i < menu->nEntries - 1; ++i) {
+        menu->entries[i] = menu->entries[i + 1];
     }
 
     if (entry->submenu) {
-        DestroySDLMenu(entry->submenu);
+        FreeSDLMenuData(entry->submenu);
     }
+    SDL_free(entry->label_cache);
 
     menu->nEntries--;
+    menu->entries[menu->nEntries] = NULL;
     SDL_TrayEntry **new_entries = (SDL_TrayEntry **)SDL_realloc(menu->entries, (menu->nEntries + 1) * sizeof(*new_entries));
 
     /* Not sure why shrinking would fail, but even if it does, we can live with a "too big" array */
     if (new_entries) {
         menu->entries = new_entries;
         menu->entries[menu->nEntries] = NULL;
-    }
-
-    if (!DeleteMenu(menu->hMenu, (UINT) entry->id, MF_BYCOMMAND)) {
-        /* This is somewhat useless since we don't return anything, but might help with eventual bugs */
-        SDL_SetError("Couldn't destroy tray entry");
     }
 
     SDL_free(entry);
@@ -545,6 +759,9 @@ SDL_TrayEntry *SDL_InsertTrayEntryAt(SDL_TrayMenu *menu, int pos, const char *la
 
     CHECK_PARAM(pos < -1 || pos > menu->nEntries) {
         SDL_InvalidParamError("pos");
+        return NULL;
+    }
+    if (!SDL_ValidateTrayEntryFlags(flags, label == NULL)) {
         return NULL;
     }
 
@@ -568,22 +785,38 @@ SDL_TrayEntry *SDL_InsertTrayEntryAt(SDL_TrayMenu *menu, int pos, const char *la
         return NULL;
     }
 
+    if (label && !(entry->label_cache = SDL_strdup(label))) {
+        SDL_OutOfMemory();
+        SDL_free(label_w);
+        SDL_free(entry);
+        return NULL;
+    }
+
     entry->parent = menu;
+    entry->separator = (label == NULL);
     entry->flags = flags;
     entry->callback = NULL;
     entry->userdata = NULL;
     entry->submenu = NULL;
-    SDL_snprintf(entry->label_cache, sizeof(entry->label_cache), "%s", label ? label : "");
 
     if (label != NULL && flags & SDL_TRAYENTRY_SUBMENU) {
         entry->submenu = (SDL_TrayMenu *)SDL_calloc(1, sizeof(*entry->submenu));
         if (!entry->submenu) {
+            SDL_free(entry->label_cache);
             SDL_free(entry);
             SDL_free(label_w);
             return NULL;
         }
 
         entry->submenu->hMenu = CreatePopupMenu();
+        if (!entry->submenu->hMenu) {
+            SDL_SetError("Couldn't create tray submenu");
+            SDL_free(entry->submenu);
+            SDL_free(entry->label_cache);
+            SDL_free(entry);
+            SDL_free(label_w);
+            return NULL;
+        }
         entry->submenu->nEntries = 0;
         entry->submenu->entries = NULL;
         entry->submenu->parent_entry = entry;
@@ -591,36 +824,37 @@ SDL_TrayEntry *SDL_InsertTrayEntryAt(SDL_TrayMenu *menu, int pos, const char *la
 
         entry->id = (UINT_PTR) entry->submenu->hMenu;
     } else {
-        entry->id = get_next_id();
+        entry->id = label ? get_next_menu_item_id(get_tray_for_menu(menu)) : 0;
+        if (label && !entry->id) {
+            SDL_free(entry->label_cache);
+            SDL_free(entry);
+            SDL_free(label_w);
+            return NULL;
+        }
     }
 
     SDL_TrayEntry **new_entries = (SDL_TrayEntry **)SDL_realloc(menu->entries, (menu->nEntries + 2) * sizeof(*new_entries));
     if (!new_entries) {
-        SDL_free(entry);
-        SDL_free(label_w);
         if (entry->submenu) {
             DestroyMenu(entry->submenu->hMenu);
             SDL_free(entry->submenu);
         }
+        SDL_free(entry->label_cache);
+        SDL_free(entry);
+        SDL_free(label_w);
         return NULL;
     }
 
     menu->entries = new_entries;
-    menu->nEntries++;
+    menu->entries[menu->nEntries] = NULL;
 
-    for (int i = menu->nEntries - 1; i > pos; i--) {
-        menu->entries[i] = menu->entries[i - 1];
-    }
-
-    new_entries[pos] = entry;
-    new_entries[menu->nEntries] = NULL;
-
+    BOOL inserted;
     if (label == NULL) {
-        InsertMenuW(menu->hMenu, windows_compatible_pos, MF_SEPARATOR | MF_BYPOSITION, entry->id, NULL);
+        inserted = InsertMenuW(menu->hMenu, windows_compatible_pos, MF_SEPARATOR | MF_BYPOSITION, entry->id, NULL);
     } else {
         UINT mf = MF_STRING | MF_BYPOSITION;
         if (flags & SDL_TRAYENTRY_SUBMENU) {
-            mf = MF_POPUP;
+            mf |= MF_POPUP;
         }
 
         if (flags & SDL_TRAYENTRY_DISABLED) {
@@ -631,25 +865,51 @@ SDL_TrayEntry *SDL_InsertTrayEntryAt(SDL_TrayMenu *menu, int pos, const char *la
             mf |= MF_CHECKED;
         }
 
-        InsertMenuW(menu->hMenu, windows_compatible_pos, mf, entry->id, label_w);
-
-        SDL_free(label_w);
+        inserted = InsertMenuW(menu->hMenu, windows_compatible_pos, mf, entry->id, label_w);
     }
+    SDL_free(label_w);
+    if (!inserted) {
+        SDL_SetError("Couldn't insert tray entry");
+        if (entry->submenu) {
+            DestroyMenu(entry->submenu->hMenu);
+            SDL_free(entry->submenu);
+        }
+        SDL_free(entry->label_cache);
+        SDL_free(entry);
+        return NULL;
+    }
+
+    for (int i = menu->nEntries; i > pos; i--) {
+        menu->entries[i] = menu->entries[i - 1];
+    }
+    menu->entries[pos] = entry;
+    menu->nEntries++;
+    menu->entries[menu->nEntries] = NULL;
 
     return entry;
 }
 
 void SDL_SetTrayEntryLabel(SDL_TrayEntry *entry, const char *label)
 {
-    if (!entry) {
+    if (!entry || entry->separator != (label == NULL) || !label) {
+        return;
+    }
+    int pos = get_tray_entry_position(entry);
+    if (pos < 0) {
+        SDL_SetError("Couldn't update tray entry label");
         return;
     }
 
-    SDL_snprintf(entry->label_cache, sizeof(entry->label_cache), "%s", label);
+    char *label_copy = SDL_strdup(label);
+    if (!label_copy) {
+        SDL_OutOfMemory();
+        return;
+    }
 
     wchar_t *label_w = escape_label(label);
 
     if (!label_w) {
+        SDL_free(label_copy);
         return;
     }
 
@@ -660,11 +920,20 @@ void SDL_SetTrayEntryLabel(SDL_TrayEntry *entry, const char *label)
     mii.dwTypeData = label_w;
     mii.cch = (UINT) SDL_wcslen(label_w);
 
-    if (!SetMenuItemInfoW(entry->parent->hMenu, (UINT) entry->id, FALSE, &mii)) {
+    if (!SetMenuItemInfoW(entry->parent->hMenu, (UINT) pos, TRUE, &mii)) {
         SDL_SetError("Couldn't update tray entry label");
+    } else {
+        SDL_free(entry->label_cache);
+        entry->label_cache = label_copy;
+        label_copy = NULL;
     }
 
+    SDL_free(label_copy);
     SDL_free(label_w);
+}
+
+void SDL_SetTrayEntryShortcut(SDL_TrayEntry *entry, SDL_Scancode scancode, SDL_Keymod mod)
+{
 }
 
 const char *SDL_GetTrayEntryLabel(SDL_TrayEntry *entry)
@@ -674,7 +943,7 @@ const char *SDL_GetTrayEntryLabel(SDL_TrayEntry *entry)
         return NULL;
     }
 
-    return entry->label_cache;
+    return entry->separator ? NULL : entry->label_cache;
 }
 
 void SDL_SetTrayEntryChecked(SDL_TrayEntry *entry, bool checked)
@@ -682,8 +951,15 @@ void SDL_SetTrayEntryChecked(SDL_TrayEntry *entry, bool checked)
     if (!entry || !(entry->flags & SDL_TRAYENTRY_CHECKBOX)) {
         return;
     }
+    int pos = get_tray_entry_position(entry);
+    if (pos < 0) {
+        SDL_SetError("Couldn't update tray entry state");
+        return;
+    }
 
-    CheckMenuItem(entry->parent->hMenu, (UINT) entry->id, checked ? MF_CHECKED : MF_UNCHECKED);
+    if (CheckMenuItem(entry->parent->hMenu, (UINT) pos, MF_BYPOSITION | (checked ? MF_CHECKED : MF_UNCHECKED)) == (UINT)-1) {
+        SDL_SetError("Couldn't update tray entry state");
+    }
 }
 
 bool SDL_GetTrayEntryChecked(SDL_TrayEntry *entry)
@@ -691,12 +967,20 @@ bool SDL_GetTrayEntryChecked(SDL_TrayEntry *entry)
     if (!entry || !(entry->flags & SDL_TRAYENTRY_CHECKBOX)) {
         return false;
     }
+    int pos = get_tray_entry_position(entry);
+    if (pos < 0) {
+        SDL_SetError("Couldn't query tray entry state");
+        return false;
+    }
 
     MENUITEMINFOW mii;
     mii.cbSize = sizeof(MENUITEMINFOW);
     mii.fMask = MIIM_STATE;
 
-    GetMenuItemInfoW(entry->parent->hMenu, (UINT) entry->id, FALSE, &mii);
+    if (!GetMenuItemInfoW(entry->parent->hMenu, (UINT) pos, TRUE, &mii)) {
+        SDL_SetError("Couldn't query tray entry state");
+        return false;
+    }
 
     return ((mii.fState & MFS_CHECKED) != 0);
 }
@@ -706,8 +990,15 @@ void SDL_SetTrayEntryEnabled(SDL_TrayEntry *entry, bool enabled)
     if (!entry) {
         return;
     }
+    int pos = get_tray_entry_position(entry);
+    if (pos < 0) {
+        SDL_SetError("Couldn't update tray entry state");
+        return;
+    }
 
-    EnableMenuItem(entry->parent->hMenu, (UINT) entry->id, MF_BYCOMMAND | (enabled ? MF_ENABLED : (MF_DISABLED | MF_GRAYED)));
+    if (EnableMenuItem(entry->parent->hMenu, (UINT) pos, MF_BYPOSITION | (enabled ? MF_ENABLED : (MF_DISABLED | MF_GRAYED))) == (UINT)-1) {
+        SDL_SetError("Couldn't update tray entry state");
+    }
 }
 
 bool SDL_GetTrayEntryEnabled(SDL_TrayEntry *entry)
@@ -715,14 +1006,22 @@ bool SDL_GetTrayEntryEnabled(SDL_TrayEntry *entry)
     if (!entry) {
         return false;
     }
+    int pos = get_tray_entry_position(entry);
+    if (pos < 0) {
+        SDL_SetError("Couldn't query tray entry state");
+        return false;
+    }
 
     MENUITEMINFOW mii;
     mii.cbSize = sizeof(MENUITEMINFOW);
     mii.fMask = MIIM_STATE;
 
-    GetMenuItemInfoW(entry->parent->hMenu, (UINT) entry->id, FALSE, &mii);
+    if (!GetMenuItemInfoW(entry->parent->hMenu, (UINT) pos, TRUE, &mii)) {
+        SDL_SetError("Couldn't query tray entry state");
+        return false;
+    }
 
-    return ((mii.fState & MFS_ENABLED) != 0);
+    return (mii.fState & (MFS_DISABLED | MFS_GRAYED)) == 0;
 }
 
 void SDL_SetTrayEntryCallback(SDL_TrayEntry *entry, SDL_TrayCallback callback, void *userdata)
@@ -737,7 +1036,7 @@ void SDL_SetTrayEntryCallback(SDL_TrayEntry *entry, SDL_TrayCallback callback, v
 
 void SDL_ClickTrayEntry(SDL_TrayEntry *entry)
 {
-	if (!entry) {
+	if (!entry || !SDL_GetTrayEntryEnabled(entry)) {
 		return;
 	}
 
@@ -791,7 +1090,8 @@ void SDL_DestroyTray(SDL_Tray *tray)
     Shell_NotifyIconW(NIM_DELETE, &tray->nid);
 
     if (tray->menu) {
-        DestroySDLMenu(tray->menu);
+        DestroyMenu(tray->menu->hMenu);
+        FreeSDLMenuData(tray->menu);
     }
 
     if (tray->icon) {
@@ -799,6 +1099,7 @@ void SDL_DestroyTray(SDL_Tray *tray)
     }
 
     if (tray->hwnd) {
+        SetWindowLongPtr(tray->hwnd, GWLP_USERDATA, 0);
         DestroyWindow(tray->hwnd);
     }
 
