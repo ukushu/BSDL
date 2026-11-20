@@ -122,6 +122,7 @@ static SDL_VideoDevice *Cocoa_CreateDevice(void)
         device->SetWindowKeyboardGrab = Cocoa_SetWindowKeyboardGrab;
         device->DestroyWindow = Cocoa_DestroyWindow;
         device->SetWindowHitTest = Cocoa_SetWindowHitTest;
+        device->StartWindowMove = Cocoa_StartWindowMove;
         device->AcceptDragAndDrop = Cocoa_AcceptDragAndDrop;
         device->UpdateWindowShape = Cocoa_UpdateWindowShape;
         device->FlashWindow = Cocoa_FlashWindow;

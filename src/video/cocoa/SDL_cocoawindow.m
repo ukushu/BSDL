@@ -1435,6 +1435,7 @@ static NSCursor *Cocoa_GetDesiredCursor(void)
 
 - (void)windowDidResignKey:(NSNotification *)aNotification
 {
+    _data.leftMouseDownEvent = nil;
     // Some other window will get mouse events, since we're not key.
     if (SDL_GetMouseFocus() == _data.window) {
         SDL_SetMouseFocus(NULL);
@@ -1874,6 +1875,10 @@ static void Cocoa_SendMouseButtonClicks(SDL_Mouse *mouse, NSEvent *theEvent, SDL
         return;
     }
 
+    if ([theEvent buttonNumber] == 0) {
+        _data.leftMouseDownEvent = theEvent;
+    }
+
     // Ignore events that aren't inside the client area (i.e. title bar.)
     if ([theEvent window]) {
         NSRect windowRect = [[[theEvent window] contentView] frame];
@@ -1933,6 +1938,10 @@ static void Cocoa_SendMouseButtonClicks(SDL_Mouse *mouse, NSEvent *theEvent, SDL
 
     if (!mouse) {
         return;
+    }
+
+    if ([theEvent buttonNumber] == 0) {
+        _data.leftMouseDownEvent = nil;
     }
 
     switch ([theEvent buttonNumber]) {
@@ -3501,6 +3510,27 @@ bool Cocoa_SetWindowHitTest(SDL_Window *window, bool enabled)
     SDL_CocoaWindowData *data = (__bridge SDL_CocoaWindowData *)window->internal;
 
     [data.listener updateHitTest];
+    return true;
+}
+
+bool Cocoa_StartWindowMove(SDL_VideoDevice *_this, SDL_Window *window, const SDL_Point *start_position)
+{
+    (void)_this;
+    (void)start_position;
+
+    if (!window || !window->internal || ![NSThread isMainThread]) {
+        return SDL_SetError("Window move requires a Cocoa window on the main thread");
+    }
+
+    SDL_CocoaWindowData *data = (__bridge SDL_CocoaWindowData *)window->internal;
+    NSEvent *mouseDownEvent = data.leftMouseDownEvent;
+    if (!data.nswindow || !mouseDownEvent || !([NSEvent pressedMouseButtons] & 1)) {
+        data.leftMouseDownEvent = nil;
+        return SDL_SetError("Window move requires an active primary-button press");
+    }
+
+    data.leftMouseDownEvent = nil;
+    [data.nswindow performWindowDragWithEvent:mouseDownEvent];
     return true;
 }
 

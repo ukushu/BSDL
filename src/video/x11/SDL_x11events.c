@@ -685,6 +685,30 @@ static void DispatchWindowMove(SDL_VideoDevice *_this, const SDL_WindowData *dat
     X11_XSync(display, 0);
 }
 
+bool X11_StartWindowMove(SDL_VideoDevice *_this, SDL_Window *window, const SDL_Point *start_position)
+{
+    SDL_WindowData *data = window ? window->internal : NULL;
+    if (!data || !start_position || SDL_GetMouseFocus() != window ||
+        !(window->flags & SDL_WINDOW_INPUT_FOCUS)) {
+        return SDL_SetError("Window move requires pointer and input focus");
+    }
+
+    float mouse_x = 0.0f, mouse_y = 0.0f;
+    const SDL_MouseButtonFlags buttons = SDL_GetMouseState(&mouse_x, &mouse_y);
+    if (!(buttons & SDL_BUTTON_LMASK)) {
+        return SDL_SetError("Window move requires the primary mouse button");
+    }
+
+    /* _NET_WM_MOVERESIZE needs the current pointer position; start_position
+       is the original button-down point and can be stale after a drag threshold. */
+    SDL_Point current_position = {
+        (int)SDL_roundf(mouse_x),
+        (int)SDL_roundf(mouse_y)
+    };
+    DispatchWindowMove(_this, data, &current_position);
+    return true;
+}
+
 static void ScheduleWindowMove(SDL_VideoDevice *_this, SDL_WindowData *data, const SDL_Point *point)
 {
     data->pending_move = true;
@@ -1383,6 +1407,14 @@ static void X11_DispatchEvent(SDL_VideoDevice *_this, XEvent *xevent)
         return;
     }
 #endif // SDL_VIDEO_DRIVER_X11_XFIXES
+
+    // The clipboard window is also the target for SDL's synthetic wakeup
+    // ClientMessage. Consume that message as an event-loop wakeup instead of
+    // routing it through the clipboard protocol handler.
+    if (xevent->type == ClientMessage &&
+        xevent->xclient.message_type == videodata->atoms._SDL_WAKEUP) {
+        return;
+    }
 
     if ((videodata->clipboard_window != None) &&
         (videodata->clipboard_window == xevent->xany.window)) {

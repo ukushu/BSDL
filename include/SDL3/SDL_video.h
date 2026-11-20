@@ -3033,6 +3033,27 @@ typedef SDL_HitTestResult (SDLCALL *SDL_HitTest)(SDL_Window *win,
 extern SDL_DECLSPEC bool SDLCALL SDL_SetWindowHitTest(SDL_Window *window, SDL_HitTest callback, void *callback_data);
 
 /**
+ * Begin a native window move from the currently active left-button drag.
+ *
+ * This is intended for gestures that have already crossed an application
+ * drag threshold. It must be called on the main thread while the primary
+ * mouse button is still held over the window. `start_position` is the
+ * original mouse-down position in window coordinates. The window manager or
+ * compositor then owns the remaining drag. Drivers without a native move
+ * operation return false.
+ *
+ * This is currently supported by the Cocoa, X11, and Wayland video drivers.
+ *
+ * \param window the window to move.
+ * \param start_position original left-button-down position in window coordinates.
+ * \returns true if the native move was started, false otherwise; call
+ *          SDL_GetError() for more information.
+ *
+ * \threadsafety This function should only be called on the main thread.
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_StartWindowMove(SDL_Window *window, const SDL_Point *start_position);
+
+/**
  * Set the shape of a transparent window.
  *
  * This sets the alpha channel of a transparent window and any fully

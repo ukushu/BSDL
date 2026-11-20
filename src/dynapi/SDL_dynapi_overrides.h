@@ -1352,3 +1352,4 @@
 #define SDL_GetTrayClickActivationToken SDL_GetTrayClickActivationToken_REAL
 #define SDL_SetTrayEntryShortcut SDL_SetTrayEntryShortcut_REAL
 #define SDL_GetTrayRect SDL_GetTrayRect_REAL
+#define SDL_StartWindowMove SDL_StartWindowMove_REAL

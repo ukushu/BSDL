@@ -1254,7 +1254,16 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
     }
 
     if (state_w) {
-        Wayland_UpdateImplicitGrabSerial(seat, serial);
+        Wayland_UpdateImplicitGrabSerial(seat, serial, seat->pointer.focus);
+        if (button == BTN_LEFT) {
+            seat->left_button_down_serial = serial;
+            seat->display->last_pointer_grab_seat = seat;
+        }
+    } else if (button == BTN_LEFT) {
+        seat->left_button_down_serial = 0;
+        if (seat->display->last_pointer_grab_seat == seat) {
+            seat->display->last_pointer_grab_seat = NULL;
+        }
     }
 
     seat->pointer.pending_frame.timestamp_ns = Wayland_GetPointerTimestamp(seat, time);
@@ -1646,8 +1655,8 @@ static void touch_handler_down(void *data, struct wl_touch *touch, uint32_t seri
     }
 
     Wayland_SeatAddTouch(seat, id, fx, fy, surface);
-    Wayland_UpdateImplicitGrabSerial(seat, serial);
     window_data = Wayland_GetWindowDataForOwnedSurface(surface);
+    Wayland_UpdateImplicitGrabSerial(seat, serial, window_data);
 
     if (window_data && window_data->surface == surface) {
         float x, y;
@@ -2313,9 +2322,8 @@ static void keyboard_handle_enter(void *data, struct wl_keyboard *keyboard,
         return;
     }
 
-    Wayland_UpdateImplicitGrabSerial(seat, serial);
-
     SDL_WindowData *window = Wayland_GetWindowDataForOwnedSurface(surface);
+    Wayland_UpdateImplicitGrabSerial(seat, serial, window);
     if (!window) {
         // Not a surface owned by SDL.
         return;
@@ -2494,7 +2502,7 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *keyboard,
     bool handled_by_ime = false;
     const Uint64 timestamp_ns = Wayland_GetKeyboardTimestamp(seat, time);
 
-    Wayland_UpdateImplicitGrabSerial(seat, serial);
+    Wayland_UpdateImplicitGrabSerial(seat, serial, seat->keyboard.focus);
 
     if (state == WL_KEYBOARD_KEY_STATE_REPEATED) {
         // If this key shouldn't be repeated, just return.
@@ -2629,6 +2637,10 @@ static const struct wl_keyboard_listener keyboard_listener = {
 
 static void Wayland_SeatDestroyPointer(SDL_WaylandSeat *seat)
 {
+    if (seat->display->last_pointer_grab_seat == seat) {
+        seat->display->last_pointer_grab_seat = NULL;
+    }
+    seat->left_button_down_serial = 0;
     Wayland_CursorStateRelease(&seat->pointer.cursor_state);
 
     // End any active gestures.
@@ -3784,6 +3796,10 @@ void Wayland_DisplayRemoveWindowReferencesFromSeats(SDL_VideoData *display, SDL_
             keyboard_handle_leave(seat, seat->keyboard.wl_keyboard, 0, window->surface);
         }
 
+        if (seat->last_implicit_grab_window == window) {
+            seat->last_implicit_grab_window = NULL;
+        }
+
         if (seat->pointer.focus == window) {
             seat->pointer.pending_frame.leave_surface = seat->pointer.focus->surface;
             pointer_dispatch_leave(seat, true);
@@ -4091,10 +4107,11 @@ void Wayland_DisplayUpdateKeyboardGrabs(SDL_VideoData *display, SDL_WindowData *
     }
 }
 
-void Wayland_UpdateImplicitGrabSerial(SDL_WaylandSeat *seat, Uint32 serial)
+void Wayland_UpdateImplicitGrabSerial(SDL_WaylandSeat *seat, Uint32 serial, SDL_WindowData *window)
 {
     if (serial > seat->last_implicit_grab_serial) {
         seat->last_implicit_grab_serial = serial;
+        seat->last_implicit_grab_window = window;
         seat->display->last_implicit_grab_seat = seat;
     }
 }

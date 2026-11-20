@@ -35,6 +35,7 @@
 #include "SDL_x11pen.h"
 #include "SDL_x11touch.h"
 #include "SDL_x11video.h"
+#include "SDL_x11events.h"
 #include "SDL_x11keyboard.h"
 #include "SDL_x11xfixes.h"
 #include "SDL_x11xinput2.h"
@@ -211,6 +212,7 @@ static SDL_VideoDevice *X11_CreateDevice(void)
     device->UpdateWindowFramebuffer = X11_UpdateWindowFramebuffer;
     device->DestroyWindowFramebuffer = X11_DestroyWindowFramebuffer;
     device->SetWindowHitTest = X11_SetWindowHitTest;
+    device->StartWindowMove = X11_StartWindowMove;
     device->AcceptDragAndDrop = X11_AcceptDragAndDrop;
     device->UpdateWindowShape = X11_UpdateWindowShape;
 #ifdef SDL_VIDEO_DRIVER_X11_XSHAPE
@@ -488,7 +490,7 @@ static bool X11_VideoInit(SDL_VideoDevice *_this)
 
     X11_InitPen(_this);
 
-    // Request currently available mime-types in the clipboard.
+    // Create the shared clipboard/wakeup window before SDL can wait or send a wakeup, then request clipboard MIME types.
     X11_XConvertSelection(data->display, data->atoms.CLIPBOARD, data->atoms.TARGETS,
             data->atoms.SDL_FORMATS, GetWindow(_this), CurrentTime);
 
