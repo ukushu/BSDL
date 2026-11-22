@@ -1507,6 +1507,13 @@ extern SDL_DECLSPEC SDL_Window * SDLCALL SDL_CreateWindowWithProperties(SDL_Prop
 #define SDL_PROP_WINDOW_CREATE_VISIONOS_SETTINGS_STRING            "SDL.window.create.visionos.settings"
 
 /**
+ * A boolean property that reports whether the Wayland compositor is
+ * interactively resizing this window. This property is maintained by BSDL's
+ * Wayland driver and is false when the window is not being resized.
+ */
+#define SDL_PROP_WINDOW_RESIZING_BOOLEAN                           "SDL.window.resizing"
+
+/**
  * Get the numeric ID of a window.
  *
  * The numeric ID is what SDL_WindowEvent references, and is necessary to map

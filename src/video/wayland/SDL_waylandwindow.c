@@ -1130,6 +1130,13 @@ static void DetermineResizeAxis(SDL_WindowData *wind, int width, int height, boo
     wind->resizing = resizing;
 }
 
+static void SetWindowResizeProperty(SDL_Window *window, bool resizing)
+{
+    if (!SDL_SetBooleanProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_RESIZING_BOOLEAN, resizing)) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "Failed to update the Wayland window resizing property: %s", SDL_GetError());
+    }
+}
+
 static void handle_xdg_toplevel_configure(void *data,
                                           struct xdg_toplevel *xdg_toplevel,
                                           int32_t width,
@@ -1138,6 +1145,7 @@ static void handle_xdg_toplevel_configure(void *data,
 {
     SDL_WindowData *wind = (SDL_WindowData *)data;
     SDL_Window *window = wind->sdlwindow;
+    const bool was_resizing = wind->resizing;
 
     enum xdg_toplevel_state *state;
     bool fullscreen = false;
@@ -1209,6 +1217,10 @@ static void handle_xdg_toplevel_configure(void *data,
     }
 
     DetermineResizeAxis(wind, width, height, resizing);
+    SetWindowResizeProperty(window, resizing);
+    if (was_resizing && !resizing && !new_configure_size) {
+        SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
+    }
     UpdateWindowFullscreen(window, fullscreen);
 
     /* Always send a maximized/restore event; if the event is redundant it will
@@ -1566,6 +1578,7 @@ static void decoration_frame_configure(struct libdecor_frame *frame,
 {
     SDL_WindowData *wind = (SDL_WindowData *)user_data;
     SDL_Window *window = wind->sdlwindow;
+    const bool was_resizing = wind->resizing;
 
     enum libdecor_window_state window_state;
     int width, height;
@@ -1576,6 +1589,7 @@ static void decoration_frame_configure(struct libdecor_frame *frame,
     bool tiled = false;
     bool suspended = false;
     bool resizing = false;
+    bool new_configure_size = false;
     wind->toplevel_constraints = 0;
 
     static const enum libdecor_window_state tiled_states = (LIBDECOR_WINDOW_STATE_TILED_LEFT | LIBDECOR_WINDOW_STATE_TILED_RIGHT |
@@ -1681,7 +1695,7 @@ static void decoration_frame_configure(struct libdecor_frame *frame,
                 height = 0;
             }
 
-            const bool new_configure_size = width != wind->last_configure.width || height != wind->last_configure.height;
+            new_configure_size = width != wind->last_configure.width || height != wind->last_configure.height;
             DetermineResizeAxis(wind, width, height, resizing);
 
             if (!width) {
@@ -1790,7 +1804,8 @@ static void decoration_frame_configure(struct libdecor_frame *frame,
     }
 
     // Store the new state.
-    const bool started_resize = !wind->resizing && resizing;
+    const bool started_resize = !was_resizing && resizing;
+    const bool ended_resize = was_resizing && !resizing;
     wind->last_configure.width = width;
     wind->last_configure.height = height;
     wind->floating = floating;
@@ -1798,6 +1813,10 @@ static void decoration_frame_configure(struct libdecor_frame *frame,
     wind->active = active;
     window->tiled = tiled;
     wind->resizing = resizing;
+    SetWindowResizeProperty(window, resizing);
+    if (ended_resize && !new_configure_size) {
+        SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
+    }
 
     // Update the window manager capabilities.
 #if SDL_LIBDECOR_CHECK_VERSION(0, 3, 0)
