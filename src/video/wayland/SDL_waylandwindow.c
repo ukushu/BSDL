@@ -24,6 +24,7 @@
 #ifdef SDL_VIDEO_DRIVER_WAYLAND
 
 #include <sys/mman.h>
+#include <time.h>
 
 #include "../SDL_sysvideo.h"
 #include "../../events/SDL_events_c.h"
@@ -702,6 +703,14 @@ static void ConfigureWindowGeometry(SDL_Window *window)
 
     // Unconditionally send the window and drawable size, the video core will deduplicate when required.
     if (!data->scale_to_display) {
+        if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE") && (window_size_changed || buffer_size_changed)) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const Uint64 timestamp = (Uint64)now.tv_sec * 1000000000u + (Uint64)now.tv_nsec;
+            SDL_Log("SDL_WAYLAND_RESIZE geometry uptime_ns=%llu window=%u size=%dx%d pixels=%dx%d",
+                    (unsigned long long)timestamp, SDL_GetWindowID(window), window_width, window_height,
+                    data->current.pixel_width, data->current.pixel_height);
+        }
         SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window_width, window_height);
     } else {
         SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, data->current.pixel_width, data->current.pixel_height);
@@ -906,6 +915,16 @@ static void surface_frame_done(void *data, struct wl_callback *cb, uint32_t time
 {
     SDL_WindowData *wind = (SDL_WindowData *)data;
 
+    if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE") &&
+        wind->shell_surface_type == WAYLAND_SHELL_SURFACE_TYPE_XDG_TOPLEVEL) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const Uint64 timestamp = (Uint64)now.tv_sec * 1000000000u + (Uint64)now.tv_nsec;
+        SDL_Log("SDL_WAYLAND_RESIZE frame_done uptime_ns=%llu window=%u pending_ack=%d serial=%u",
+                (unsigned long long)timestamp, SDL_GetWindowID(wind->sdlwindow),
+                wind->pending_config_ack, wind->shell_surface.xdg.serial);
+    }
+
     /* XXX: This is needed to work around an Nvidia egl-wayland bug due to buffer coordinates
      *      being used with wl_surface_damage, which causes part of the output to not be
      *      updated when using a viewport with an output region larger than the source region.
@@ -918,11 +937,21 @@ static void surface_frame_done(void *data, struct wl_callback *cb, uint32_t time
 
     wind->pending_state_commit = false;
 
+    /* Geometry changes can synchronously trigger an expose and surface commit. */
+    wl_callback_destroy(cb);
+    wind->surface_frame_callback = wl_surface_frame(wind->surface);
+    wl_callback_add_listener(wind->surface_frame_callback, &surface_frame_listener, data);
+
     if (wind->shell_surface_type == WAYLAND_SHELL_SURFACE_TYPE_XDG_TOPLEVEL) {
+        wind->resize_config_applied = false;
         if (wind->pending_config_ack) {
             wind->pending_config_ack = false;
-            ConfigureWindowGeometry(wind->sdlwindow);
             xdg_surface_ack_configure(wind->shell_surface.xdg.surface, wind->shell_surface.xdg.serial);
+            if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE")) {
+                SDL_Log("SDL_WAYLAND_RESIZE apply source=frame_done window=%u serial=%u resizing=%d",
+                        SDL_GetWindowID(wind->sdlwindow), wind->shell_surface.xdg.serial, wind->resizing);
+            }
+            ConfigureWindowGeometry(wind->sdlwindow);
         }
     } else {
         wind->resizing = false;
@@ -951,9 +980,6 @@ static void surface_frame_done(void *data, struct wl_callback *cb, uint32_t time
         }
     }
 
-    wl_callback_destroy(cb);
-    wind->surface_frame_callback = wl_surface_frame(wind->surface);
-    wl_callback_add_listener(wind->surface_frame_callback, &surface_frame_listener, data);
 }
 
 static const struct wl_callback_listener surface_frame_listener = {
@@ -982,15 +1008,29 @@ static void handle_xdg_surface_configure(void *data, struct xdg_surface *xdg, ui
     SDL_WindowData *wind = (SDL_WindowData *)data;
     SDL_Window *window = wind->sdlwindow;
 
-    /* Interactive resizes are throttled by acking and committing only the most recent configuration at
-     * the next frame callback, or certain combinations of clients and compositors can exhibit severe lag
-     * when resizing.
+    /* Apply the first interactive resize promptly and coalesce later configurations until the
+     * next frame callback. The callback applies the latest pending configuration so the final
+     * size is not lost. ponytail: at most two applications per callback interval; use a
+     * compositor-driven render deadline to reduce this to one without adding a frame of latency.
      */
     wind->shell_surface.xdg.serial = serial;
-    if (!wind->resizing) {
+    if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE")) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const Uint64 timestamp = (Uint64)now.tv_sec * 1000000000u + (Uint64)now.tv_nsec;
+        SDL_Log("SDL_WAYLAND_RESIZE configure uptime_ns=%llu window=%u serial=%u resizing=%d applied=%d pending_ack=%d",
+                (unsigned long long)timestamp, SDL_GetWindowID(window), serial,
+                wind->resizing, wind->resize_config_applied, wind->pending_config_ack);
+    }
+    if (!wind->resizing || !wind->resize_config_applied) {
         wind->pending_config_ack = false;
-        ConfigureWindowGeometry(window);
         xdg_surface_ack_configure(xdg, serial);
+        wind->resize_config_applied = wind->resizing;
+        if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE")) {
+            SDL_Log("SDL_WAYLAND_RESIZE apply source=configure window=%u serial=%u resizing=%d",
+                    SDL_GetWindowID(window), serial, wind->resizing);
+        }
+        ConfigureWindowGeometry(window);
         if (wind->shell_surface_type == WAYLAND_SHELL_SURFACE_TYPE_XDG_POPUP) {
             // Position-only configure state takes effect on the next surface
             // commit. Event-driven clients may otherwise never submit it.
@@ -1814,6 +1854,10 @@ static void decoration_frame_configure(struct libdecor_frame *frame,
     window->tiled = tiled;
     wind->resizing = resizing;
     SetWindowResizeProperty(window, resizing);
+    if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE")) {
+        SDL_Log("SDL_WAYLAND_RESIZE libdecor_configure window=%u resizing=%d started=%d size=%dx%d",
+                SDL_GetWindowID(window), resizing, started_resize, width, height);
+    }
     if (ended_resize && !new_configure_size) {
         SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
     }
@@ -1848,6 +1892,16 @@ static void decoration_frame_configure(struct libdecor_frame *frame,
         struct libdecor_state *state = libdecor_state_new(wind->current.logical_width, wind->current.logical_height);
         libdecor_frame_commit(frame, state, configuration);
         libdecor_state_free(state);
+        if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE")) {
+            SDL_Log("SDL_WAYLAND_RESIZE libdecor_apply window=%u resizing=%d size=%dx%d",
+                    SDL_GetWindowID(window), resizing,
+                    wind->current.logical_width, wind->current.logical_height);
+        }
+
+        if (wind->libdecor_visibility_pending) {
+            wind->libdecor_visibility_pending = false;
+            libdecor_frame_set_visibility(frame, wind->libdecor_visible);
+        }
 
         // Always send an exposure event during a new frame to ensure forward progress if the frame callback already occurred.
         if (started_resize) {
@@ -2447,11 +2501,9 @@ static void Wayland_CreateLibdecorShellSurface(SDL_VideoDevice *_this, SDL_Windo
         SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Failed to create libdecor frame!");
     } else {
         libdecor_frame_set_app_id(data->shell_surface.libdecor.frame, data->app_id);
+        data->libdecor_visible = !(window->flags & SDL_WINDOW_BORDERLESS);
+        data->libdecor_visibility_pending = !data->libdecor_visible;
         libdecor_frame_map(data->shell_surface.libdecor.frame);
-        if (window->flags & SDL_WINDOW_BORDERLESS) {
-            // Note: Calling this with 'true' immediately after mapping will cause the libdecor Cairo plugin to crash.
-            libdecor_frame_set_visibility(data->shell_surface.libdecor.frame, false);
-        }
 
         if (c->zxdg_exporter_v2) {
             data->exported = zxdg_exporter_v2_export_toplevel(c->zxdg_exporter_v2, data->surface);
@@ -3030,7 +3082,10 @@ void Wayland_SetWindowBordered(SDL_VideoDevice *_this, SDL_Window *window, bool 
 
 #ifdef HAVE_LIBDECOR_H
     if (wind->shell_surface_type == WAYLAND_SHELL_SURFACE_TYPE_LIBDECOR) {
-        if (wind->shell_surface.libdecor.frame) {
+        if (wind->shell_surface_status == WAYLAND_SHELL_SURFACE_STATUS_WAITING_FOR_CONFIGURE) {
+            wind->libdecor_visibility_pending = true;
+            wind->libdecor_visible = bordered;
+        } else if (wind->shell_surface.libdecor.frame) {
             libdecor_frame_set_visibility(wind->shell_surface.libdecor.frame, bordered);
         }
     } else

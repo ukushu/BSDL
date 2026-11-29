@@ -802,11 +802,28 @@ bool X11_TriggerHitTestAction(SDL_VideoDevice *_this, SDL_WindowData *data, cons
     return false;
 }
 
+static Bool X11_IsDestroyNotifyForWindow(Display *display, XEvent *event, XPointer arg)
+{
+    Window window = *(Window *)arg;
+
+    return event->type == DestroyNotify && event->xdestroywindow.window == window;
+}
+
 static void X11_UpdateUserTime(SDL_WindowData *data, const unsigned long latest)
 {
     if (latest && (latest != data->user_time)) {
         SDL_VideoData *videodata = data->videodata;
         Display *display = videodata->display;
+
+        // A native window can be destroyed while earlier input events are still queued.
+        // Handle its DestroyNotify first so this property update cannot target a dead XID.
+        // ponytail: This scans the queued events in O(n) per input timestamp; use indexed pending-destroy tracking if queue depth makes it measurable.
+        XEvent event;
+        if (X11_XCheckIfEvent(display, &event, X11_IsDestroyNotifyForWindow, (XPointer)&data->xwindow)) {
+            X11_XPutBackEvent(display, &event);
+            return;
+        }
+
         X11_XChangeProperty(display, data->xwindow, videodata->atoms._NET_WM_USER_TIME,
                             XA_CARDINAL, 32, PropModeReplace,
                             (const unsigned char *)&latest, 1);

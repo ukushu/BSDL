@@ -686,6 +686,12 @@ typedef struct WindowData
     int refcount;
     SDL_GPUSwapchainComposition swapchainComposition;
     SDL_GPUPresentMode presentMode;
+    bool surfaceSupportCacheEnabled;
+    SDL_AtomicInt surfaceSupportCacheValid;
+    VkSurfaceFormatKHR *surfaceFormats;
+    Uint32 surfaceFormatsLength;
+    VkPresentModeKHR *surfacePresentModes;
+    Uint32 surfacePresentModesLength;
     bool needsSwapchainRecreate;
     bool needsSurfaceRecreate;
     Uint32 swapchainCreateWidth;
@@ -722,6 +728,7 @@ typedef struct SwapchainSupportDetails
     Uint32 formatsLength;
     VkPresentModeKHR *presentModes;
     Uint32 presentModesLength;
+    bool arraysBorrowed;
 } SwapchainSupportDetails;
 
 typedef struct VulkanPresentData
@@ -4468,26 +4475,36 @@ static bool VULKAN_INTERNAL_CreateSubresourceView(
 
 // Swapchain
 
+static void VULKAN_INTERNAL_FreeSwapchainSupportDetails(
+    SwapchainSupportDetails *supportDetails)
+{
+    if (!supportDetails->arraysBorrowed) {
+        SDL_free(supportDetails->formats);
+        SDL_free(supportDetails->presentModes);
+    }
+}
+
 static bool VULKAN_INTERNAL_QuerySwapchainSupport(
     VulkanRenderer *renderer,
     VkPhysicalDevice physicalDevice,
     VkSurfaceKHR surface,
+    WindowData *windowData,
     SwapchainSupportDetails *outputDetails)
 {
     VkResult result;
     VkBool32 supportsPresent;
-
+    const bool traceResize = SDL_getenv("SDL_WAYLAND_RESIZE_TRACE") != NULL;
     renderer->vkGetPhysicalDeviceSurfaceSupportKHR(
         physicalDevice,
         renderer->queueFamilyIndex,
         surface,
         &supportsPresent);
-
     // Initialize these in case anything fails
     outputDetails->formats = NULL;
     outputDetails->formatsLength = 0;
     outputDetails->presentModes = NULL;
     outputDetails->presentModesLength = 0;
+    outputDetails->arraysBorrowed = false;
 
     if (!supportsPresent) {
         SET_STRING_ERROR_AND_RETURN("This surface does not support presenting!", false);
@@ -4504,11 +4521,30 @@ static bool VULKAN_INTERNAL_QuerySwapchainSupport(
         SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Opaque presentation unsupported! Expect weird transparency bugs!");
     }
 
+    if (windowData->surfaceSupportCacheEnabled && SDL_GetAtomicInt(&windowData->surfaceSupportCacheValid)) {
+        outputDetails->formats = windowData->surfaceFormats;
+        outputDetails->formatsLength = windowData->surfaceFormatsLength;
+        outputDetails->presentModes = windowData->surfacePresentModes;
+        outputDetails->presentModesLength = windowData->surfacePresentModesLength;
+        outputDetails->arraysBorrowed = true;
+        if (traceResize) {
+            SDL_Log("SDL_VULKAN_RESIZE surface_support_cache window=%u hit=1",
+                    SDL_GetWindowID(windowData->window));
+        }
+        return true;
+    }
+
+    const Uint64 stageStart = traceResize ? SDL_GetTicksNS() : 0;
     result = renderer->vkGetPhysicalDeviceSurfaceFormatsKHR(
         physicalDevice,
         surface,
         &outputDetails->formatsLength,
         NULL);
+    if (traceResize) {
+        SDL_Log("SDL_VULKAN_RESIZE surface_format_count window=%u duration_ns=%llu result=%d count=%u",
+                SDL_GetWindowID(windowData->window),
+                (unsigned long long)(SDL_GetTicksNS() - stageStart), result, outputDetails->formatsLength);
+    }
     if (result != VK_SUCCESS) {
         // Make sure the driver didn't mess up this value.
         outputDetails->formatsLength = 0;
@@ -4584,6 +4620,39 @@ static bool VULKAN_INTERNAL_QuerySwapchainSupport(
     /* If we made it here, all the queries were successful. This does NOT
      * necessarily mean there are any supported formats or present modes!
      */
+    if (!windowData->surfaceSupportCacheEnabled) {
+        return true;
+    }
+
+    VkSurfaceFormatKHR *cachedFormats = NULL;
+    VkPresentModeKHR *cachedPresentModes = NULL;
+    if (outputDetails->formatsLength > 0) {
+        cachedFormats = SDL_malloc(sizeof(VkSurfaceFormatKHR) * outputDetails->formatsLength);
+    }
+    if (outputDetails->presentModesLength > 0) {
+        cachedPresentModes = SDL_malloc(sizeof(VkPresentModeKHR) * outputDetails->presentModesLength);
+    }
+    if ((outputDetails->formatsLength == 0 || cachedFormats) &&
+        (outputDetails->presentModesLength == 0 || cachedPresentModes)) {
+        if (outputDetails->formatsLength > 0) {
+            SDL_memcpy(cachedFormats, outputDetails->formats,
+                       sizeof(VkSurfaceFormatKHR) * outputDetails->formatsLength);
+        }
+        if (outputDetails->presentModesLength > 0) {
+            SDL_memcpy(cachedPresentModes, outputDetails->presentModes,
+                       sizeof(VkPresentModeKHR) * outputDetails->presentModesLength);
+        }
+        SDL_free(windowData->surfaceFormats);
+        SDL_free(windowData->surfacePresentModes);
+        windowData->surfaceFormats = cachedFormats;
+        windowData->surfaceFormatsLength = outputDetails->formatsLength;
+        windowData->surfacePresentModes = cachedPresentModes;
+        windowData->surfacePresentModesLength = outputDetails->presentModesLength;
+        SDL_SetAtomicInt(&windowData->surfaceSupportCacheValid, true);
+    } else {
+        SDL_free(cachedFormats);
+        SDL_free(cachedPresentModes);
+    }
     return true;
 }
 
@@ -4646,6 +4715,7 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
             renderer,
             renderer->physicalDevice,
             windowData->surface,
+            windowData,
             &swapchainSupportDetails)) {
         return false;
     }
@@ -4679,13 +4749,7 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
         swapchainSupportDetails.presentModesLength);
 
     if (!hasValidSwapchainComposition || !hasValidPresentMode) {
-        if (swapchainSupportDetails.formatsLength > 0) {
-            SDL_free(swapchainSupportDetails.formats);
-        }
-
-        if (swapchainSupportDetails.presentModesLength > 0) {
-            SDL_free(swapchainSupportDetails.presentModes);
-        }
+        VULKAN_INTERNAL_FreeSwapchainSupportDetails(&swapchainSupportDetails);
 
         if (!hasValidSwapchainComposition) {
             SET_STRING_ERROR_AND_RETURN("Device does not support requested swapchain composition!", false);
@@ -4699,12 +4763,7 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
     // NVIDIA + Win32 can return 0 extent when the window is minimized. Try again!
     if (swapchainSupportDetails.capabilities.currentExtent.width == 0 ||
         swapchainSupportDetails.capabilities.currentExtent.height == 0) {
-        if (swapchainSupportDetails.formatsLength > 0) {
-            SDL_free(swapchainSupportDetails.formats);
-        }
-        if (swapchainSupportDetails.presentModesLength > 0) {
-            SDL_free(swapchainSupportDetails.presentModes);
-        }
+        VULKAN_INTERNAL_FreeSwapchainSupportDetails(&swapchainSupportDetails);
         return VULKAN_INTERNAL_TRY_AGAIN;
     }
 
@@ -4746,12 +4805,7 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
         if (swapchainSupportDetails.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) {
             compositeAlphaFlag = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
         } else {
-            if (swapchainSupportDetails.formatsLength > 0) {
-                SDL_free(swapchainSupportDetails.formats);
-            }
-            if (swapchainSupportDetails.presentModesLength > 0) {
-                SDL_free(swapchainSupportDetails.presentModes);
-            }
+            VULKAN_INTERNAL_FreeSwapchainSupportDetails(&swapchainSupportDetails);
             return SDL_SetError("Transparent Vulkan windows require premultiplied composite alpha");
         }
     } else if (swapchainSupportDetails.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
@@ -4763,12 +4817,7 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
     } else if (swapchainSupportDetails.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) {
         compositeAlphaFlag = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
     } else {
-        if (swapchainSupportDetails.formatsLength > 0) {
-            SDL_free(swapchainSupportDetails.formats);
-        }
-        if (swapchainSupportDetails.presentModesLength > 0) {
-            SDL_free(swapchainSupportDetails.presentModes);
-        }
+        VULKAN_INTERNAL_FreeSwapchainSupportDetails(&swapchainSupportDetails);
         return SDL_SetError("Vulkan surface does not support any composite alpha mode");
     }
 
@@ -4808,12 +4857,7 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
         renderer->vkDestroySwapchainKHR(renderer->logicalDevice, swapchainCreateInfo.oldSwapchain, NULL);
     }
 
-    if (swapchainSupportDetails.formatsLength > 0) {
-        SDL_free(swapchainSupportDetails.formats);
-    }
-    if (swapchainSupportDetails.presentModesLength > 0) {
-        SDL_free(swapchainSupportDetails.presentModes);
-    }
+    VULKAN_INTERNAL_FreeSwapchainSupportDetails(&swapchainSupportDetails);
 
     if (vulkanResult != VK_SUCCESS) {
         windowData->swapchain = VK_NULL_HANDLE;
@@ -9850,11 +9894,32 @@ static bool VULKAN_INTERNAL_OnWindowResize(void *userdata, SDL_Event *e)
 {
     SDL_Window *w = (SDL_Window *)userdata;
     WindowData *data;
-    if (e->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && e->window.windowID == SDL_GetWindowID(w)) {
-        data = VULKAN_INTERNAL_FetchWindowData(w);
+    if (e->window.windowID != SDL_GetWindowID(w)) {
+        return true;
+    }
+
+    data = VULKAN_INTERNAL_FetchWindowData(w);
+    if (data == NULL) {
+        return true;
+    }
+
+    if (e->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
         data->needsSwapchainRecreate = true;
         data->swapchainCreateWidth = e->window.data1;
         data->swapchainCreateHeight = e->window.data2;
+    } else if (e->type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+               e->type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED) {
+        SDL_SetAtomicInt(&data->surfaceSupportCacheValid, false);
+    }
+
+    return true;
+}
+
+static bool VULKAN_INTERNAL_OnDisplayChange(void *userdata, SDL_Event *e)
+{
+    WindowData *windowData = (WindowData *)userdata;
+    if (e->type >= SDL_EVENT_DISPLAY_FIRST && e->type <= SDL_EVENT_DISPLAY_LAST) {
+        SDL_SetAtomicInt(&windowData->surfaceSupportCacheValid, false);
     }
 
     return true;
@@ -9884,6 +9949,7 @@ static bool VULKAN_SupportsSwapchainComposition(
             renderer,
             renderer->physicalDevice,
             surface,
+            windowData,
             &supportDetails)) {
 
         result = VULKAN_INTERNAL_VerifySwapSurfaceFormat(
@@ -9901,8 +9967,7 @@ static bool VULKAN_SupportsSwapchainComposition(
                 supportDetails.formatsLength);
         }
 
-        SDL_free(supportDetails.formats);
-        SDL_free(supportDetails.presentModes);
+        VULKAN_INTERNAL_FreeSwapchainSupportDetails(&supportDetails);
     }
 
     return result;
@@ -9932,6 +9997,7 @@ static bool VULKAN_SupportsPresentMode(
             renderer,
             renderer->physicalDevice,
             surface,
+            windowData,
             &supportDetails)) {
 
         result = VULKAN_INTERNAL_VerifySwapPresentMode(
@@ -9939,8 +10005,7 @@ static bool VULKAN_SupportsPresentMode(
             supportDetails.presentModes,
             supportDetails.presentModesLength);
 
-        SDL_free(supportDetails.formats);
-        SDL_free(supportDetails.presentModes);
+        VULKAN_INTERNAL_FreeSwapchainSupportDetails(&supportDetails);
     }
 
     return result;
@@ -9996,6 +10061,7 @@ static bool VULKAN_ClaimWindow(
             return false;
         }
 
+        windowData->surfaceSupportCacheEnabled = SDL_AddEventWatch(VULKAN_INTERNAL_OnDisplayChange, windowData);
         Uint32 createSwapchainResult = VULKAN_INTERNAL_CreateSwapchain(renderer, windowData);
         if (createSwapchainResult == 1) {
             SDL_SetPointerProperty(SDL_GetWindowProperties(window), WINDOW_PROPERTY_DATA, windowData);
@@ -10016,6 +10082,17 @@ static bool VULKAN_ClaimWindow(
 
             return true;
         } else if (createSwapchainResult == VULKAN_INTERNAL_TRY_AGAIN) {
+            if (windowData->surfaceSupportCacheEnabled) {
+                SDL_RemoveEventWatch(VULKAN_INTERNAL_OnDisplayChange, windowData);
+                windowData->surfaceSupportCacheEnabled = false;
+            }
+            SDL_free(windowData->surfaceFormats);
+            SDL_free(windowData->surfacePresentModes);
+            windowData->surfaceFormats = NULL;
+            windowData->surfacePresentModes = NULL;
+            windowData->surfaceFormatsLength = 0;
+            windowData->surfacePresentModesLength = 0;
+            SDL_SetAtomicInt(&windowData->surfaceSupportCacheValid, false);
             windowData->needsSwapchainRecreate = true;
             return true;
         } else {
@@ -10024,6 +10101,11 @@ static bool VULKAN_ClaimWindow(
                 renderer->instance,
                 windowData->surface,
                 NULL);
+            SDL_free(windowData->surfaceFormats);
+            SDL_free(windowData->surfacePresentModes);
+            if (windowData->surfaceSupportCacheEnabled) {
+                SDL_RemoveEventWatch(VULKAN_INTERNAL_OnDisplayChange, windowData);
+            }
             SDL_free(windowData);
             return false;
         }
@@ -10068,6 +10150,8 @@ static void VULKAN_ReleaseWindow(
     VULKAN_INTERNAL_DestroySwapchain(
         (VulkanRenderer *)driverData,
         windowData);
+    SDL_free(windowData->surfaceFormats);
+    SDL_free(windowData->surfacePresentModes);
 
     renderer->vkDestroySurfaceKHR(
         renderer->instance,
@@ -10085,10 +10169,12 @@ static void VULKAN_ReleaseWindow(
     }
     SDL_UnlockMutex(renderer->windowLock);
 
-    SDL_free(windowData);
-
     SDL_ClearProperty(SDL_GetWindowProperties(window), WINDOW_PROPERTY_DATA);
     SDL_RemoveWindowEventWatch(SDL_WINDOW_EVENT_WATCH_NORMAL, VULKAN_INTERNAL_OnWindowResize, window);
+    if (windowData->surfaceSupportCacheEnabled) {
+        SDL_RemoveEventWatch(VULKAN_INTERNAL_OnDisplayChange, windowData);
+    }
+    SDL_free(windowData);
 }
 
 static Uint32 VULKAN_INTERNAL_RecreateSwapchain(
@@ -10264,6 +10350,7 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
         SDL_VideoDevice *videoDevice = SDL_GetVideoDevice();
         SDL_assert(videoDevice);
         SDL_assert(videoDevice->Vulkan_CreateSurface);
+        SDL_SetAtomicInt(&windowData->surfaceSupportCacheValid, false);
         renderer->vkDestroySurfaceKHR(
                 renderer->instance,
                 windowData->surface,
@@ -10344,6 +10431,7 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
         if (acquireResult == VK_ERROR_SURFACE_LOST_KHR) {
             windowData->needsSurfaceRecreate = true;
             windowData->needsSwapchainRecreate = true;
+            SDL_SetAtomicInt(&windowData->surfaceSupportCacheValid, false);
             return true;
         }
 
@@ -10897,9 +10985,15 @@ static VkResult VULKAN_INTERNAL_PresentCommandBuffer(
         presentInfo.pImageIndices = &presentData->swapchainImageIndex;
         presentInfo.pResults = NULL;
 
+        const Uint64 presentStart = SDL_GetTicksNS();
         presentResult = renderer->vkQueuePresentKHR(
             renderer->unifiedQueue,
             &presentInfo);
+        if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE")) {
+            SDL_Log("SDL_VULKAN_RESIZE queue_present window=%u duration_ns=%llu result=%d",
+                    SDL_GetWindowID(presentData->windowData->window),
+                    (unsigned long long)(SDL_GetTicksNS() - presentStart), presentResult);
+        }
 
         if (presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR || presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
             // If presenting, the swapchain is using the in-flight fence
@@ -10999,11 +11093,17 @@ static bool VULKAN_Submit(
     submitInfo.pSignalSemaphores = vulkanCommandBuffer->signalSemaphores;
     submitInfo.signalSemaphoreCount = vulkanCommandBuffer->signalSemaphoreCount;
 
+    const Uint64 queueSubmitStart = SDL_GetTicksNS();
     vulkanResult = renderer->vkQueueSubmit(
         renderer->unifiedQueue,
         1,
         &submitInfo,
         vulkanCommandBuffer->inFlightFence->fence);
+    if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE") && vulkanCommandBuffer->presentDataCount > 0) {
+        SDL_Log("SDL_VULKAN_RESIZE queue_submit window=%u duration_ns=%llu result=%d",
+                SDL_GetWindowID(vulkanCommandBuffer->presentDatas[0].windowData->window),
+                (unsigned long long)(SDL_GetTicksNS() - queueSubmitStart), vulkanResult);
+    }
 
     if (vulkanResult != VK_SUCCESS) {
         SDL_UnlockMutex(renderer->submitLock);

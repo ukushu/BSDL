@@ -944,6 +944,11 @@ static void pointer_dispatch_absolute_motion(SDL_WaylandSeat *seat, bool warp)
                 break;
             }
 
+            if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE")) {
+                SDL_Log("SDL_WAYLAND_RESIZE hit_test=%d constraints=0x%x",
+                        rc, window_data->toplevel_constraints);
+            }
+
             if (rc != window_data->hit_test_result) {
                 window_data->hit_test_result = rc;
                 Wayland_SeatUpdatePointerCursor(seat);
@@ -1164,10 +1169,15 @@ static bool Wayland_ProcessHitTest(SDL_WaylandSeat *seat, Uint32 serial)
 #endif
                 if (window_data->shell_surface_type == WAYLAND_SHELL_SURFACE_TYPE_XDG_TOPLEVEL) {
                 if (window_data->shell_surface.xdg.toplevel.xdg_toplevel) {
+                    const uint32_t edge = directions[window_data->hit_test_result - SDL_HITTEST_RESIZE_TOPLEFT];
+                    if (SDL_getenv("SDL_WAYLAND_RESIZE_TRACE")) {
+                        SDL_Log("SDL_WAYLAND_RESIZE request hit_test=%d edge=%u",
+                                window_data->hit_test_result, edge);
+                    }
                     xdg_toplevel_resize(window_data->shell_surface.xdg.toplevel.xdg_toplevel,
                                         seat->wl_seat,
                                         serial,
-                                        directions[window_data->hit_test_result - SDL_HITTEST_RESIZE_TOPLEFT]);
+                                        edge);
                 }
             }
             return true;

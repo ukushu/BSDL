@@ -21,6 +21,7 @@
 
 #include <SDL3/SDL.h>
 #include <X11/Xatom.h>
+#include <X11/keysym.h>
 #include <X11/Xlib.h>
 
 static Display *native_display;
@@ -31,6 +32,7 @@ static struct
     Window survivor;
     int sequence;
     int sibling_event;
+    int input_event;
     int pending_event;
     int destroy_event;
 } ordering;
@@ -87,6 +89,8 @@ static bool SDLCALL X11EventHook(void *userdata, XEvent *event)
 
     if (event->type == DestroyNotify && event->xdestroywindow.window == ordering.marker) {
         ordering.sibling_event = ++ordering.sequence;
+    } else if (event->type == KeyPress && event->xkey.window == ordering.window) {
+        ordering.input_event = ++ordering.sequence;
     } else if (event->type == ClientMessage && event->xclient.window == ordering.survivor && event->xclient.data.l[0] == 0x53444c) {
         ordering.pending_event = ++ordering.sequence;
     } else if (event->type == DestroyNotify && event->xdestroywindow.window == ordering.window) {
@@ -154,10 +158,34 @@ static bool DestroyWindowBeforeNotify(SDL_Window *window)
 {
     Display *display;
     Window xwindow = (Window)SDL_GetNumberProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+    XEvent key_event;
 
     if (!xwindow) {
         return false;
     }
+
+    ordering.window = xwindow;
+    ordering.sequence = 0;
+    ordering.input_event = 0;
+    ordering.destroy_event = 0;
+
+    SDL_zero(key_event);
+    key_event.xkey.type = KeyPress;
+    key_event.xkey.display = native_display;
+    key_event.xkey.window = xwindow;
+    key_event.xkey.root = DefaultRootWindow(native_display);
+    key_event.xkey.time = 1;
+    key_event.xkey.x = 5;
+    key_event.xkey.y = 5;
+    key_event.xkey.x_root = 5;
+    key_event.xkey.y_root = 5;
+    key_event.xkey.keycode = XKeysymToKeycode(native_display, XK_a);
+    key_event.xkey.same_screen = True;
+    if (!XSendEvent(native_display, xwindow, False, KeyPressMask, &key_event)) {
+        return false;
+    }
+    XSync(native_display, False);
+
     display = XOpenDisplay(NULL);
     if (!display) {
         return false;
@@ -165,6 +193,11 @@ static bool DestroyWindowBeforeNotify(SDL_Window *window)
     XDestroyWindow(display, xwindow);
     XSync(display, False);
     XCloseDisplay(display);
+    SDL_PumpEvents();
+    if (!ordering.input_event || !ordering.destroy_event || ordering.input_event >= ordering.destroy_event) {
+        SDL_Log("external destroy: queued input/destroy event order was %d/%d", ordering.input_event, ordering.destroy_event);
+        return false;
+    }
     SDL_DestroyWindow(window);
     XSync(native_display, False);
     return true;

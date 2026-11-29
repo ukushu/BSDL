@@ -69,6 +69,10 @@ struct SDL_WindowData
             Uint32 serial;
         } xdg;
     } shell_surface;
+#ifdef HAVE_LIBDECOR_H
+    bool libdecor_visibility_pending;
+    bool libdecor_visible;
+#endif
     enum
     {
         WAYLAND_SHELL_SURFACE_TYPE_UNKNOWN = 0,
@@ -237,6 +241,7 @@ struct SDL_WindowData
     bool resizing;
     bool active;
     bool pending_config_ack;
+    bool resize_config_applied;
     bool pending_state_commit;
     bool limits_changed;
     bool is_fullscreen;
