@@ -203,6 +203,7 @@ static void *GetSelectionData(SDL_VideoDevice *_this, Atom selection_type,
         selection = videodata->atoms.SDL_SELECTION;
         X11_XConvertSelection(display, selection_type, XA_MIME, selection, owner,
                               CurrentTime);
+        X11_XFlush(display);
 
         if (WaitForSelection(_this, selection_type, &videodata->selection_waiting) == false) {
             data = NULL;
