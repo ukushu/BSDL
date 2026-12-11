@@ -939,7 +939,9 @@ static void X11_HandleClipboardEvent(SDL_VideoDevice *_this, const XEvent *xeven
         SDL_Log("window CLIPBOARD: SelectionNotify (requestor = 0x%lx, target = %s, property = %s)",
                xsel->requestor, targetName, propName);
 #endif
-        if (xsel->target == videodata->atoms.TARGETS && xsel->property == videodata->atoms.SDL_FORMATS) {
+        // A response requested from a previous owner can arrive after we publish our own data.
+        if (xsel->target == videodata->atoms.TARGETS && xsel->property == videodata->atoms.SDL_FORMATS &&
+            X11_XGetSelectionOwner(display, videodata->atoms.CLIPBOARD) != GetWindow(_this)) {
             /* the new mime formats are the SDL_FORMATS property as an array of Atoms */
             Atom atom = None;
             Atom *patom;
@@ -1003,7 +1005,9 @@ static void X11_HandleClipboardEvent(SDL_VideoDevice *_this, const XEvent *xeven
         } else if (XA_CLIPBOARD != None && xevent->xselectionclear.selection == XA_CLIPBOARD) {
             clipboard = &videodata->clipboard;
         }
-        if (clipboard && clipboard->callback) {
+        // Ignore an old SelectionClear if we have since acquired the selection again.
+        if (clipboard && clipboard->callback &&
+            X11_XGetSelectionOwner(display, xevent->xselectionclear.selection) != GetWindow(_this)) {
             if (clipboard->sequence) {
                 SDL_CancelClipboardData(clipboard->sequence);
             } else {
